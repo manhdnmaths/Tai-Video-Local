@@ -1,42 +1,35 @@
 name: Build APK
-
 on:
   workflow_dispatch:
   push:
     branches: [main]
-
 permissions:
   contents: read
-
 jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-
       - name: Extract source
         run: unzip -q Tai-Video-Local-Source-v2.0.0-alpha.6.zip -d source
-
-      - name: Set up JDK 21
-        uses: actions/setup-java@v4
+      - name: Apply alpha 7 subtitle changes
+        working-directory: source/Tai-Video-Local-2.0.0-alpha.6
+        run: echo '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' | base64 -d | gzip -dc | git apply
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "21"
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
-
-      - name: Build installable debug APK
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build ARM64 APK
         working-directory: source/Tai-Video-Local-2.0.0-alpha.6
         run: |
           chmod +x gradlew
-          ./gradlew assembleGenericDebug --stacktrace
-
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
+          ./gradlew assembleGenericDebug -PnoSplits -PABI_FILTERS=arm64-v8a --stacktrace
+          mkdir -p apk
+          cp app/build/outputs/apk/generic/debug/*.apk apk/Tai-Video-Local-v2.0.0-alpha.7-arm64-v8a.apk
+      - uses: actions/upload-artifact@v4
         with:
-          name: Tai-Video-Local-v2.0.0-alpha.6
-          path: source/Tai-Video-Local-2.0.0-alpha.6/app/build/outputs/apk/generic/debug/*.apk
+          name: Tai-Video-Local-v2.0.0-alpha.7-arm64-v8a
+          path: source/Tai-Video-Local-2.0.0-alpha.6/apk/*.apk
           if-no-files-found: error
-          retention-days: 30
