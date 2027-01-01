@@ -1,0 +1,246 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 05ca7df..bbe07d6 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -47,7 +47,7 @@ android {
+         applicationId = "vn.thanglong.taiyoutubelocal"
+         minSdk = 24
+         targetSdk = 35
+-        versionCode = 200_000_200
++        versionCode = 200_000_210
+         check(versionCode == currentVersionCode)
+ 
+         versionName = baseVersionName
+diff --git a/app/src/main/java/com/junkfood/seal/download/DownloaderV2.kt b/app/src/main/java/com/junkfood/seal/download/DownloaderV2.kt
+index 8aac861..0ef1ca2 100644
+--- a/app/src/main/java/com/junkfood/seal/download/DownloaderV2.kt
++++ b/app/src/main/java/com/junkfood/seal/download/DownloaderV2.kt
+@@ -34,7 +34,9 @@ import kotlin.collections.set
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.FlowPreview
++import kotlinx.coroutines.Job
+ import kotlinx.coroutines.SupervisorJob
++import kotlinx.coroutines.delay
+ import kotlinx.coroutines.flow.distinctUntilChanged
+ import kotlinx.coroutines.flow.map
+ import kotlinx.coroutines.flow.onEach
+@@ -45,6 +47,11 @@ private const val TAG = "DownloaderV2"
+ 
+ private const val MAX_CONCURRENCY = 3
+ 
++private const val STALL_CHECK_MILLIS = 5_000L
++private const val SLOW_AFTER_MILLIS = 45_000L
++private const val STALLED_AFTER_MILLIS = 180_000L
++private const val TOAST_TITLE_LENGTH = 40
++
+ interface DownloaderV2 {
+     fun getTaskStateMap(): SnapshotStateMap<Task, Task.State>
+ 
+@@ -172,27 +179,75 @@ class DownloaderV2Impl(private val appContext: Context) : DownloaderV2, KoinComp
+             is Running,
+             Idle,
+             ReadyWithInfo -> {
+-                acknowledge(R.string.task_already_active)
++                showToast(appContext.getString(R.string.task_already_active))
+                 return
+             }
+             else -> {
+                 taskStateMap += task to state
+-                acknowledge(R.string.task_accepted)
++                showToast(appContext.getString(R.string.task_accepted))
+             }
+         }
+     }
+ 
+-    private var acknowledgement: Toast? = null
++    private var currentToast: Toast? = null
+ 
+-    /** The dialog closes at once, often over another app, so confirm that the tap was received. */
+-    private fun acknowledge(textId: Int) {
++    /** The user is often in another app, so every outcome is announced with a toast. */
++    private fun showToast(text: String) {
+         scope.launch(Dispatchers.Main) {
+             // Replace the previous one, or a playlist would queue a toast per video.
+-            acknowledgement?.cancel()
+-            acknowledgement =
+-                Toast.makeText(appContext, appContext.getString(textId), Toast.LENGTH_LONG).also {
+-                    it.show()
++            currentToast?.cancel()
++            currentToast =
++                Toast.makeText(appContext, text, Toast.LENGTH_LONG).also { it.show() }
++        }
++    }
++
++    private val Task.shortTitle: String
++        get() =
++            viewState.title.let {
++                if (it.length > TOAST_TITLE_LENGTH) it.take(TOAST_TITLE_LENGTH).trim() + "…" else it
++            }
++
++    private fun Task.announceCompleted(fileMissing: Boolean) =
++        showToast(
++            appContext.getString(
++                if (fileMissing) R.string.toast_completed_no_file else R.string.toast_completed,
++                shortTitle,
++            )
++        )
++
++    private fun Task.announceFailed(throwable: Throwable) =
++        showToast(
++            appContext.getString(
++                R.string.toast_failed,
++                appContext.getString(
++                    DownloadErrorHint.from(throwable.message) ?: R.string.toast_failed_unknown
++                ),
++            )
++        )
++
++    /** Says so when [job] makes no progress for a long time. It may still finish by itself. */
++    private fun Task.watchForStall(job: Job) {
++        scope.launch(Dispatchers.Default) {
++            var lastProgress: Any? = null
++            var idleMillis = 0L
++            while (true) {
++                delay(STALL_CHECK_MILLIS)
++                val state = taskStateMap[this@watchForStall]?.downloadState
++                if (state !is DownloadState.Cancelable || state.job !== job) return@launch
++                val progress = (state as? Running)?.let { it.progress to it.progressText }
++                if (progress != lastProgress) {
++                    lastProgress = progress
++                    idleMillis = 0L
++                    continue
+                 }
++                idleMillis += STALL_CHECK_MILLIS
++                when (idleMillis) {
++                    SLOW_AFTER_MILLIS ->
++                        showToast(appContext.getString(R.string.toast_slow, shortTitle))
++                    STALLED_AFTER_MILLIS ->
++                        showToast(appContext.getString(R.string.toast_stalled, shortTitle))
++                }
++            }
+         }
+     }
+ 
+@@ -310,6 +365,7 @@ class DownloaderV2Impl(private val appContext: Context) : DownloaderV2, KoinComp
+                             return@onFailure
+                         }
+                         task.downloadState = Error(throwable = throwable, action = FetchInfo)
++                        announceFailed(throwable)
+                         NotificationUtil.notifyError(
+                             title = viewState.title,
+                             textId = DownloadErrorHint.from(throwable.message) ?: R.string.download_error_msg,
+@@ -318,7 +374,10 @@ class DownloaderV2Impl(private val appContext: Context) : DownloaderV2, KoinComp
+                         )
+                     }
+             }
+-            .also { job -> downloadState = FetchingInfo(job = job, taskId = id) }
++            .also { job ->
++                downloadState = FetchingInfo(job = job, taskId = id)
++                watchForStall(job)
++            }
+     }
+ 
+     private fun Task.download() {
+@@ -366,6 +425,10 @@ class DownloaderV2Impl(private val appContext: Context) : DownloaderV2, KoinComp
+                             }
+                         }
+                         downloadState = Completed(pathList.firstOrNull())
++                        // In private mode the list is always empty.
++                        announceCompleted(
++                            fileMissing = pathList.isEmpty() && !preferences.privateMode
++                        )
+ 
+                         val text =
+                             appContext.getString(
+@@ -394,6 +457,7 @@ class DownloaderV2Impl(private val appContext: Context) : DownloaderV2, KoinComp
+                             return@onFailure
+                         }
+                         downloadState = Error(throwable = throwable, action = Download)
++                        announceFailed(throwable)
+                         NotificationUtil.notifyError(
+                             title = viewState.title,
+                             textId = DownloadErrorHint.from(throwable.message) ?: R.string.download_error_msg,
+@@ -402,7 +466,10 @@ class DownloaderV2Impl(private val appContext: Context) : DownloaderV2, KoinComp
+                         )
+                     }
+             }
+-            .also { job -> downloadState = Running(job = job, taskId = id) }
++            .also { job ->
++                downloadState = Running(job = job, taskId = id)
++                watchForStall(job)
++            }
+     }
+ 
+     private fun Task.cancelImpl(): Boolean {
+@@ -492,6 +559,7 @@ class DownloaderV2Impl(private val appContext: Context) : DownloaderV2, KoinComp
+                             return@onFailure
+                         }
+                         downloadState = Error(throwable = throwable, action = Download)
++                        announceFailed(throwable)
+                         NotificationUtil.notifyError(
+                             title = viewState.title,
+                             textId = DownloadErrorHint.from(throwable.message) ?: R.string.download_error_msg,
+@@ -501,6 +569,7 @@ class DownloaderV2Impl(private val appContext: Context) : DownloaderV2, KoinComp
+                     }
+                     .onSuccess {
+                         downloadState = Completed(null)
++                        announceCompleted(fileMissing = false)
+ 
+                         val text = appContext.getString(R.string.status_completed)
+ 
+@@ -512,6 +581,9 @@ class DownloaderV2Impl(private val appContext: Context) : DownloaderV2, KoinComp
+                         )
+                     }
+             }
+-            .also { downloadState = Running(job = it, taskId = id) }
++            .also { job ->
++                downloadState = Running(job = job, taskId = id)
++                watchForStall(job)
++            }
+     }
+ }
+diff --git a/app/src/main/res/values-vi/strings.xml b/app/src/main/res/values-vi/strings.xml
+index bbed182..5855e18 100644
+--- a/app/src/main/res/values-vi/strings.xml
++++ b/app/src/main/res/values-vi/strings.xml
+@@ -19,6 +19,12 @@
+     <string name="active_downloads">Đang xử lý %d mục</string>
+     <string name="task_accepted">Đã nhận lệnh, đang xử lý…</string>
+     <string name="task_already_active">Mục này đang được tải rồi</string>
++    <string name="toast_completed">✅ Đã tải xong: %s</string>
++    <string name="toast_completed_no_file">⚠️ Đã chạy xong nhưng không thấy tệp, cần kiểm tra lại: %s</string>
++    <string name="toast_failed">❌ Tải lỗi. %s</string>
++    <string name="toast_failed_unknown">Hãy mở app để xem lại.</string>
++    <string name="toast_slow">⏳ Chưa xong, đang lâu hơn bình thường: %s</string>
++    <string name="toast_stalled">⚠️ Có thể bị treo. Kiểm tra mạng, hoặc hủy rồi thử lại: %s</string>
+     <string name="no_separate_subtitles">Không tìm thấy phụ đề ở ngôn ngữ đã chọn. Hãy thử “Tất cả phụ đề có sẵn”.</string>
+     <string name="video_directory">Thư mục video</string>
+     <string name="thumbnail_directory">Thư mục ảnh thumbnail (JPG/PNG)</string>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 356a6f4..0d274ca 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -18,6 +18,12 @@
+     <string name="active_downloads">Processing %d items</string>
+     <string name="task_accepted">Request received, processing…</string>
+     <string name="task_already_active">This item is already downloading</string>
++    <string name="toast_completed">✅ Downloaded: %s</string>
++    <string name="toast_completed_no_file">⚠️ Finished, but no file was found. Please check: %s</string>
++    <string name="toast_failed">❌ Download failed. %s</string>
++    <string name="toast_failed_unknown">Open the app to check.</string>
++    <string name="toast_slow">⏳ Not finished yet, taking longer than usual: %s</string>
++    <string name="toast_stalled">⚠️ May be stuck. Check the network, or cancel and retry: %s</string>
+     <string name="no_separate_subtitles">No subtitles found in the chosen languages. Try “All available subtitles”.</string>
+     <string name="app_name" translatable="false">Tải Video Local</string>
+     <string name="video_directory">Video folder</string>
+diff --git a/buildSrc/src/main/kotlin/Version.kt b/buildSrc/src/main/kotlin/Version.kt
+index 5cfba25..7edf37a 100644
+--- a/buildSrc/src/main/kotlin/Version.kt
++++ b/buildSrc/src/main/kotlin/Version.kt
+@@ -57,4 +57,4 @@ private const val BETA = VARIANT * 2
+ private const val RELEASE_CANDIDATE = VARIANT * 3
+ 
+ val currentVersion: Version =
+-    Version.Alpha(versionMajor = 2, versionMinor = 0, versionPatch = 0, versionBuild = 10)
++    Version.Alpha(versionMajor = 2, versionMinor = 0, versionPatch = 0, versionBuild = 11)
