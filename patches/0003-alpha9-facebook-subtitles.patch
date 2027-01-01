@@ -1,0 +1,126 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index c93c26b..4ce47ae 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -47,7 +47,7 @@ android {
+         applicationId = "vn.thanglong.taiyoutubelocal"
+         minSdk = 24
+         targetSdk = 35
+-        versionCode = 200_000_180
++        versionCode = 200_000_190
+         check(versionCode == currentVersionCode)
+ 
+         versionName = baseVersionName
+diff --git a/app/src/main/java/com/junkfood/seal/util/DownloadUtil.kt b/app/src/main/java/com/junkfood/seal/util/DownloadUtil.kt
+index 98fd3bb..11427bb 100644
+--- a/app/src/main/java/com/junkfood/seal/util/DownloadUtil.kt
++++ b/app/src/main/java/com/junkfood/seal/util/DownloadUtil.kt
+@@ -667,12 +667,42 @@ object DownloadUtil {
+             )
+         }
+ 
++    private class NoSubtitlesException(message: String) : Exception(message)
++
++    private val youtubeHost = Regex("""https?://([\w-]+\.)*(youtube(-nocookie)?\.com|youtu\.be)/.*""")
++
++    /**
++     * Only YouTube offers machine translations and marks the original language. Elsewhere a video
++     * usually has one or two subtitles, so take those when none match the chosen languages.
++     */
+     @CheckResult
+     fun downloadSubtitles(
+         url: String,
+         taskId: String,
+         preferences: DownloadPreferences,
+         progressCallback: ((Float, Long, String) -> Unit)?,
++    ): Result<List<String>> {
++        val result = downloadSelectedSubtitles(url, taskId, preferences, progressCallback)
++        val all = SubtitleSelection.ALL_LANGUAGES
++        if (
++            result.exceptionOrNull() !is NoSubtitlesException ||
++                preferences.subtitleLanguage == all ||
++                youtubeHost.matches(url)
++        )
++            return result
++        return downloadSelectedSubtitles(
++            url,
++            taskId,
++            preferences.copy(subtitleLanguage = all),
++            progressCallback,
++        )
++    }
++
++    private fun downloadSelectedSubtitles(
++        url: String,
++        taskId: String,
++        preferences: DownloadPreferences,
++        progressCallback: ((Float, Long, String) -> Unit)?,
+     ): Result<List<String>> = runCatching {
+         // Stage separately so success is based on files from this task, not old downloads.
+         val staging = File(context.cacheDir, "subtitles-${UUID.randomUUID()}")
+@@ -716,7 +746,7 @@ object DownloadUtil {
+                 if (files.isEmpty()) {
+                     val log = result.getOrThrow().err.trim()
+                     val message = context.getString(R.string.no_separate_subtitles)
+-                    throw YoutubeDLException(if (log.isEmpty()) message else "$message\n$log")
++                    throw NoSubtitlesException(if (log.isEmpty()) message else "$message\n$log")
+                 }
+                 val paths =
+                     if (sdcard) {
+diff --git a/app/src/main/java/com/junkfood/seal/util/SubtitleSelection.kt b/app/src/main/java/com/junkfood/seal/util/SubtitleSelection.kt
+index 814e830..96935d0 100644
+--- a/app/src/main/java/com/junkfood/seal/util/SubtitleSelection.kt
++++ b/app/src/main/java/com/junkfood/seal/util/SubtitleSelection.kt
+@@ -13,12 +13,13 @@ data class SubtitleSelection(
+     /** Value for `--sub-langs`: each item is a regex that has to match the whole language code. */
+     fun toLanguageOption(): String =
+         if (all) {
+-            "all,-live_chat"
++            ALL_LANGUAGES
+         } else {
+             buildList {
+                     // "vi-en" is the Vietnamese translation of subtitles written in English.
+-                    if (vietnamese) addAll(listOf("vi", "vi-VN", "vi-orig", "vi-en", "vie.*"))
+-                    if (english) addAll(listOf("en", "en-US", "en-GB", "en-orig", "eng.*"))
++                    // Facebook uses codes like "vi_VN".
++                    if (vietnamese) addAll(listOf("vi", "vi-VN", "vi-orig", "vi-en", "vi_.*", "vie.*"))
++                    if (english) addAll(listOf("en", "en-US", "en-GB", "en-orig", "en_.*", "eng.*"))
+                     if (original) add(".*-orig")
+                 }
+                 .joinToString(",")
+@@ -38,6 +39,8 @@ data class SubtitleSelection(
+             .joinToString(",")
+ 
+     companion object {
++        const val ALL_LANGUAGES = "all,-live_chat"
++
+         fun decode(value: String): SubtitleSelection {
+             if (value.isBlank()) return SubtitleSelection()
+             val items = value.split(",")
+diff --git a/app/src/test/java/com/junkfood/seal/DownloadReliabilityTest.kt b/app/src/test/java/com/junkfood/seal/DownloadReliabilityTest.kt
+index 100ecba..bb0ad8b 100644
+--- a/app/src/test/java/com/junkfood/seal/DownloadReliabilityTest.kt
++++ b/app/src/test/java/com/junkfood/seal/DownloadReliabilityTest.kt
+@@ -41,7 +41,11 @@ class DownloadReliabilityTest {
+         val selection = SubtitleSelection(vietnamese = true, english = true)
+         assertEquals(selection, SubtitleSelection.decode(selection.encode()))
+         assertEquals(SubtitleSelection(), SubtitleSelection.decode(""))
+-        assertTrue("vi" in selection.toLanguageOption().split(","))
++        val patterns = selection.toLanguageOption().split(",").map { Regex(it) }
++        listOf("vi", "vi-VN", "vi_VN", "vie-VN", "en", "en_US", "eng-US").forEach { code ->
++            assertTrue(code, patterns.any { it.matches(code) })
++        }
++        assertFalse(patterns.any { it.matches("fr_FR") })
+         assertEquals("all,-live_chat", SubtitleSelection(all = true).toLanguageOption())
+         assertFalse(SubtitleSelection(all = true).includeTranslations)
+     }
+diff --git a/buildSrc/src/main/kotlin/Version.kt b/buildSrc/src/main/kotlin/Version.kt
+index 4936cb9..ca90b1e 100644
+--- a/buildSrc/src/main/kotlin/Version.kt
++++ b/buildSrc/src/main/kotlin/Version.kt
+@@ -57,4 +57,4 @@ private const val BETA = VARIANT * 2
+ private const val RELEASE_CANDIDATE = VARIANT * 3
+ 
+ val currentVersion: Version =
+-    Version.Alpha(versionMajor = 2, versionMinor = 0, versionPatch = 0, versionBuild = 8)
++    Version.Alpha(versionMajor = 2, versionMinor = 0, versionPatch = 0, versionBuild = 9)
