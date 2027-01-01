@@ -1,0 +1,392 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index bbe07d6..d3cae9e 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -47,7 +47,7 @@ android {
+         applicationId = "vn.thanglong.taiyoutubelocal"
+         minSdk = 24
+         targetSdk = 35
+-        versionCode = 200_000_210
++        versionCode = 200_000_220
+         check(versionCode == currentVersionCode)
+ 
+         versionName = baseVersionName
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 768f095..d49df3e 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -44,6 +44,10 @@
+             android:exported="false"
+             android:label="CrashReportActivity"
+             android:theme="@style/Theme.Seal" />
++        <activity
++            android:name=".SubtitleViewerActivity"
++            android:exported="false"
++            android:theme="@style/Theme.Seal" />
+         <activity
+             android:name=".QuickDownloadActivity"
+             android:excludeFromRecents="true"
+diff --git a/app/src/main/java/com/junkfood/seal/SubtitleViewerActivity.kt b/app/src/main/java/com/junkfood/seal/SubtitleViewerActivity.kt
+new file mode 100644
+index 0000000..3907bae
+--- /dev/null
++++ b/app/src/main/java/com/junkfood/seal/SubtitleViewerActivity.kt
+@@ -0,0 +1,204 @@
++package com.junkfood.seal
++
++import android.content.Context
++import android.content.Intent
++import android.net.Uri
++import android.os.Build
++import android.os.Bundle
++import androidx.activity.ComponentActivity
++import androidx.activity.compose.setContent
++import androidx.activity.enableEdgeToEdge
++import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.layout.PaddingValues
++import androidx.compose.foundation.layout.fillMaxSize
++import androidx.compose.foundation.layout.padding
++import androidx.compose.foundation.lazy.LazyColumn
++import androidx.compose.foundation.lazy.items
++import androidx.compose.foundation.text.selection.SelectionContainer
++import androidx.compose.material.icons.Icons
++import androidx.compose.material.icons.outlined.ContentCopy
++import androidx.compose.material.icons.outlined.Share
++import androidx.compose.material3.ExperimentalMaterial3Api
++import androidx.compose.material3.FilterChip
++import androidx.compose.material3.Icon
++import androidx.compose.material3.IconButton
++import androidx.compose.material3.MaterialTheme
++import androidx.compose.material3.Scaffold
++import androidx.compose.material3.Text
++import androidx.compose.material3.TopAppBar
++import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.produceState
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.saveable.rememberSaveable
++import androidx.compose.runtime.setValue
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.platform.LocalClipboardManager
++import androidx.compose.ui.res.stringResource
++import androidx.compose.ui.text.AnnotatedString
++import androidx.compose.ui.text.style.TextOverflow
++import androidx.compose.ui.unit.dp
++import androidx.documentfile.provider.DocumentFile
++import com.junkfood.seal.ui.common.LocalDarkTheme
++import com.junkfood.seal.ui.common.SettingsProvider
++import com.junkfood.seal.ui.component.BackButton
++import com.junkfood.seal.ui.theme.SealTheme
++import com.junkfood.seal.util.FileUtil
++import com.junkfood.seal.util.PreferenceUtil
++import com.junkfood.seal.util.SubtitleText
++import com.junkfood.seal.util.makeToast
++import com.junkfood.seal.util.setLanguage
++import java.io.File
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.runBlocking
++import kotlinx.coroutines.withContext
++
++/** Most phones have no app that opens subtitle files, so they are shown here. */
++class SubtitleViewerActivity : ComponentActivity() {
++
++    companion object {
++        private const val SCHEME = "subtitle"
++
++        // The path goes in the data URI: pending intents that differ only in extras are merged.
++        fun createIntent(context: Context, path: String): Intent =
++            Intent(context, SubtitleViewerActivity::class.java)
++                .setData(Uri.fromParts(SCHEME, path, null))
++    }
++
++    override fun onCreate(savedInstanceState: Bundle?) {
++        super.onCreate(savedInstanceState)
++        enableEdgeToEdge()
++        if (Build.VERSION.SDK_INT < 33) {
++            runBlocking { setLanguage(PreferenceUtil.getLocaleFromPreference()) }
++        }
++        val path = intent.data?.schemeSpecificPart
++        if (path.isNullOrEmpty()) {
++            finish()
++            return
++        }
++
++        setContent {
++            SettingsProvider(WindowWidthSizeClass.Compact) {
++                SealTheme(
++                    darkTheme = LocalDarkTheme.current.isDarkTheme(),
++                    isHighContrastModeEnabled = LocalDarkTheme.current.isHighContrastModeEnabled,
++                ) {
++                    val content by
++                        produceState<Result<String>?>(initialValue = null, path) {
++                            value = withContext(Dispatchers.IO) { runCatching { read(path) } }
++                        }
++                    SubtitleViewerPage(
++                        name = remember { nameOf(path) },
++                        content = content,
++                        onShare = {
++                            val intent = FileUtil.createIntentForSharingFile(path)
++                            if (intent == null) makeToast(R.string.file_unavailable)
++                            else
++                                startActivity(
++                                    Intent.createChooser(intent, getString(R.string.share))
++                                )
++                        },
++                        onBack = { finish() },
++                    )
++                }
++            }
++        }
++    }
++
++    private fun isContentUri(path: String) = path.startsWith("content://")
++
++    private fun read(path: String): String =
++        if (isContentUri(path))
++            contentResolver.openInputStream(Uri.parse(path))!!.bufferedReader().use {
++                it.readText()
++            }
++        else File(path).readText()
++
++    private fun nameOf(path: String): String =
++        if (isContentUri(path))
++            DocumentFile.fromSingleUri(this, Uri.parse(path))?.name.orEmpty()
++        else File(path).name
++}
++
++@OptIn(ExperimentalMaterial3Api::class)
++@Composable
++private fun SubtitleViewerPage(
++    name: String,
++    content: Result<String>?,
++    onShare: () -> Unit,
++    onBack: () -> Unit,
++) {
++    val context = androidx.compose.ui.platform.LocalContext.current
++    val clipboardManager = LocalClipboardManager.current
++    var textOnly by rememberSaveable { mutableStateOf(true) }
++    val text =
++        remember(content, textOnly) {
++            val raw = content?.getOrNull().orEmpty()
++            if (textOnly) SubtitleText.toPlainText(raw) else raw
++        }
++    val lines = remember(text) { text.lines() }
++
++    Scaffold(
++        modifier = Modifier.fillMaxSize(),
++        topBar = {
++            TopAppBar(
++                title = {
++                    Text(
++                        text = name,
++                        style = MaterialTheme.typography.titleMedium,
++                        maxLines = 1,
++                        overflow = TextOverflow.Ellipsis,
++                    )
++                },
++                navigationIcon = { BackButton(onClick = onBack) },
++                actions = {
++                    IconButton(
++                        enabled = text.isNotEmpty(),
++                        onClick = {
++                            // Android rejects very large clips.
++                            runCatching { clipboardManager.setText(AnnotatedString(text)) }
++                                .onSuccess { context.makeToast(R.string.subtitle_copied) }
++                                .onFailure { context.makeToast(R.string.subtitle_too_long) }
++                        },
++                    ) {
++                        Icon(Icons.Outlined.ContentCopy, stringResource(R.string.subtitle_copy))
++                    }
++                    IconButton(onClick = onShare) {
++                        Icon(Icons.Outlined.Share, stringResource(R.string.share))
++                    }
++                },
++            )
++        },
++    ) { padding ->
++        Column(Modifier.padding(padding)) {
++            FilterChip(
++                selected = textOnly,
++                onClick = { textOnly = !textOnly },
++                label = { Text(stringResource(R.string.subtitle_text_only)) },
++                modifier = Modifier.padding(horizontal = 16.dp),
++            )
++            if (content?.isFailure == true) {
++                Text(
++                    text = stringResource(R.string.file_unavailable),
++                    modifier = Modifier.padding(16.dp),
++                )
++            }
++            SelectionContainer {
++                LazyColumn(
++                    modifier = Modifier.fillMaxSize(),
++                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
++                ) {
++                    items(lines) {
++                        Text(
++                            text = it,
++                            style = MaterialTheme.typography.bodyLarge,
++                            modifier = Modifier.padding(vertical = 2.dp),
++                        )
++                    }
++                }
++            }
++        }
++    }
++}
+diff --git a/app/src/main/java/com/junkfood/seal/util/FileUtil.kt b/app/src/main/java/com/junkfood/seal/util/FileUtil.kt
+index c2acd65..43dd1be 100644
+--- a/app/src/main/java/com/junkfood/seal/util/FileUtil.kt
++++ b/app/src/main/java/com/junkfood/seal/util/FileUtil.kt
+@@ -14,6 +14,7 @@ import androidx.core.content.FileProvider
+ import androidx.documentfile.provider.DocumentFile
+ import com.junkfood.seal.App.Companion.context
+ import com.junkfood.seal.R
++import com.junkfood.seal.SubtitleViewerActivity
+ import java.io.File
+ import okhttp3.internal.closeQuietly
+ 
+@@ -67,17 +68,31 @@ object FileUtil {
+ 
+     fun createIntentForOpeningFile(path: String?): Intent? =
+         createIntentForFile(path)?.let {
+-            it.apply {
++            if (path != null && isSubtitleFile(path)) {
++                SubtitleViewerActivity.createIntent(context, path)
++                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
++            } else it.apply {
+                 action = (Intent.ACTION_VIEW)
+                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+             }
+         }
+ 
++    private fun isSubtitleFile(path: String): Boolean {
++        val name =
++            if (path.startsWith("content://"))
++                DocumentFile.fromSingleUri(context, Uri.parse(path))?.name.orEmpty()
++            else path
++        return name.contains(Regex(SUBTITLE_REGEX, RegexOption.IGNORE_CASE))
++    }
++
+     fun createIntentForSharingFile(path: String?): Intent? =
+         createIntentForFile(path)?.apply {
+             action = Intent.ACTION_SEND
+             putExtra(Intent.EXTRA_STREAM, data)
+-            val mimeType = data?.let { context.contentResolver.getType(it) } ?: "media/*"
++            val mimeType =
++                // Few apps accept the subtitle types, and the files are plain text.
++                if (path != null && isSubtitleFile(path)) "text/plain"
++                else data?.let { context.contentResolver.getType(it) } ?: "media/*"
+             setDataAndType(this.data, mimeType)
+             clipData = ClipData(null, arrayOf(mimeType), ClipData.Item(data))
+         }
+diff --git a/app/src/main/java/com/junkfood/seal/util/SubtitleText.kt b/app/src/main/java/com/junkfood/seal/util/SubtitleText.kt
+new file mode 100644
+index 0000000..e3c3f67
+--- /dev/null
++++ b/app/src/main/java/com/junkfood/seal/util/SubtitleText.kt
+@@ -0,0 +1,28 @@
++package com.junkfood.seal.util
++
++/** Extracts the spoken text from SRT, VTT and LRC subtitles. */
++object SubtitleText {
++    // Closing brackets are escaped because Android's regex engine requires it.
++    private val cueTiming = Regex("""^\s*[\d:.,]+\s*-->\s*[\d:.,]+.*$""")
++    private val lrcTiming = Regex("""^(\[\d+:\d+(\.\d+)?\])+""")
++    private val lrcMetadata = Regex("""^\[[a-z]+:.*\]$""")
++    private val tag = Regex("""</?[a-zA-Z][^>]*>|<[\d:.]+>|\{\\[^}]*\}""")
++    private val vttHeader = Regex("""^(WEBVTT|Kind:|Language:|NOTE|STYLE).*""")
++
++    fun toPlainText(content: String): String {
++        val lines = content.removePrefix("\uFEFF").lines()
++        val result = mutableListOf<String>()
++        lines.forEachIndexed { index, line ->
++            val isCueNumber =
++                line.isNotBlank() &&
++                    line.trim().all(Char::isDigit) &&
++                    lines.getOrNull(index + 1)?.let(cueTiming::matches) == true
++            if (isCueNumber || cueTiming.matches(line)) return@forEachIndexed
++            if (vttHeader.matches(line) || lrcMetadata.matches(line)) return@forEachIndexed
++            val text = line.replace(lrcTiming, "").replace(tag, "").trim()
++            // Auto-generated captions repeat the previous line while they scroll.
++            if (text.isNotEmpty() && text != result.lastOrNull()) result += text
++        }
++        return result.joinToString("\n")
++    }
++}
+diff --git a/app/src/main/res/values-vi/strings.xml b/app/src/main/res/values-vi/strings.xml
+index 5855e18..5c20582 100644
+--- a/app/src/main/res/values-vi/strings.xml
++++ b/app/src/main/res/values-vi/strings.xml
+@@ -25,6 +25,10 @@
+     <string name="toast_failed_unknown">Hãy mở app để xem lại.</string>
+     <string name="toast_slow">⏳ Chưa xong, đang lâu hơn bình thường: %s</string>
+     <string name="toast_stalled">⚠️ Có thể bị treo. Kiểm tra mạng, hoặc hủy rồi thử lại: %s</string>
++    <string name="subtitle_copied">Đã sao chép phụ đề</string>
++    <string name="subtitle_too_long">Phụ đề quá dài để sao chép. Hãy dùng nút chia sẻ.</string>
++    <string name="subtitle_copy">Sao chép phụ đề</string>
++    <string name="subtitle_text_only">Chỉ hiện lời, ẩn mốc thời gian</string>
+     <string name="no_separate_subtitles">Không tìm thấy phụ đề ở ngôn ngữ đã chọn. Hãy thử “Tất cả phụ đề có sẵn”.</string>
+     <string name="video_directory">Thư mục video</string>
+     <string name="thumbnail_directory">Thư mục ảnh thumbnail (JPG/PNG)</string>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 0d274ca..c94bd9f 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -24,6 +24,10 @@
+     <string name="toast_failed_unknown">Open the app to check.</string>
+     <string name="toast_slow">⏳ Not finished yet, taking longer than usual: %s</string>
+     <string name="toast_stalled">⚠️ May be stuck. Check the network, or cancel and retry: %s</string>
++    <string name="subtitle_copied">Subtitles copied</string>
++    <string name="subtitle_too_long">Too long to copy. Use the share button.</string>
++    <string name="subtitle_copy">Copy subtitles</string>
++    <string name="subtitle_text_only">Text only, no timestamps</string>
+     <string name="no_separate_subtitles">No subtitles found in the chosen languages. Try “All available subtitles”.</string>
+     <string name="app_name" translatable="false">Tải Video Local</string>
+     <string name="video_directory">Video folder</string>
+diff --git a/app/src/test/java/com/junkfood/seal/DownloadReliabilityTest.kt b/app/src/test/java/com/junkfood/seal/DownloadReliabilityTest.kt
+index bb0ad8b..2e11150 100644
+--- a/app/src/test/java/com/junkfood/seal/DownloadReliabilityTest.kt
++++ b/app/src/test/java/com/junkfood/seal/DownloadReliabilityTest.kt
+@@ -2,6 +2,7 @@ package com.junkfood.seal
+ 
+ import com.junkfood.seal.util.DownloadErrorHint
+ import com.junkfood.seal.util.SubtitleSelection
++import com.junkfood.seal.util.SubtitleText
+ import com.junkfood.seal.util.YtDlpEngine
+ import org.junit.Assert.assertEquals
+ import org.junit.Assert.assertFalse
+@@ -36,6 +37,21 @@ class DownloadReliabilityTest {
+         assertNull(DownloadErrorHint.from("something else"))
+     }
+ 
++    @Test
++    fun subtitlePlainText() {
++        val srt =
++            "\uFEFF1\r\n00:00:00,100 --> 00:00:02,000\r\n<i>Xin chào</i>\r\n\r\n" +
++                "2\r\n00:00:02,000 --> 00:00:03,000\r\n2027\r\ncác bạn\r\n"
++        assertEquals("Xin chào\n2027\ncác bạn", SubtitleText.toPlainText(srt))
++
++        val vtt =
++            "WEBVTT\nKind: captions\nLanguage: vi\n\n00:00.000 --> 00:01.000 align:start\nmột\n\n" +
++                "00:01.000 --> 00:02.000\nmột\nhai<00:00:01.500><c> ba</c>\n"
++        assertEquals("một\nhai ba", SubtitleText.toPlainText(vtt))
++
++        assertEquals("lời", SubtitleText.toPlainText("[ti:Tên]\n[00:01.20]lời"))
++    }
++
+     @Test
+     fun subtitleSelection() {
+         val selection = SubtitleSelection(vietnamese = true, english = true)
+diff --git a/buildSrc/src/main/kotlin/Version.kt b/buildSrc/src/main/kotlin/Version.kt
+index 7edf37a..538263d 100644
+--- a/buildSrc/src/main/kotlin/Version.kt
++++ b/buildSrc/src/main/kotlin/Version.kt
+@@ -57,4 +57,4 @@ private const val BETA = VARIANT * 2
+ private const val RELEASE_CANDIDATE = VARIANT * 3
+ 
+ val currentVersion: Version =
+-    Version.Alpha(versionMajor = 2, versionMinor = 0, versionPatch = 0, versionBuild = 11)
++    Version.Alpha(versionMajor = 2, versionMinor = 0, versionPatch = 0, versionBuild = 12)
