@@ -9,6 +9,9 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      # SHA-256 of the public signing certificate. Updates install only over an APK with the same one.
+      SIGNING_CERT_SHA256: 5493d450e78325105483064d18dfabc7add72997c23ea1e76cfb1266c6b5e22e
     steps:
       - uses: actions/checkout@v4
       - name: Extract source
@@ -25,6 +28,26 @@ jobs:
           distribution: temurin
           java-version: '21'
       - uses: gradle/actions/setup-gradle@v4
+      - name: Set up signing key
+        id: signing
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+        run: |
+          if [ -z "$SIGNING_KEYSTORE_BASE64" ] || [ -z "$SIGNING_PASSWORD" ]; then
+            echo "::warning::Signing secrets are not set. This APK uses a temporary key and cannot be updated in place."
+            echo "suffix=-temporary-key" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          umask 077
+          printf '%s' "$SIGNING_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/signing.p12"
+          {
+            echo "storeFile=$RUNNER_TEMP/signing.p12"
+            echo "storePassword=$SIGNING_PASSWORD"
+            echo "keyAlias=taivideolocal"
+            echo "keyPassword=$SIGNING_PASSWORD"
+          } > source/Tai-Video-Local-2.0.0-alpha.6/keystore.properties
+          echo "fixed=true" >> "$GITHUB_OUTPUT"
       - name: Run unit tests
         working-directory: source/Tai-Video-Local-2.0.0-alpha.6
         run: |
@@ -36,8 +59,14 @@ jobs:
           ./gradlew assembleGenericDebug -PnoSplits -PABI_FILTERS=arm64-v8a --stacktrace
           mkdir -p apk
           cp app/build/outputs/apk/generic/debug/*.apk apk/Tai-Video-Local-v2.0.0-alpha.8-arm64-v8a.apk
+      - name: Verify signing certificate
+        if: steps.signing.outputs.fixed == 'true'
+        run: |
+          apksigner=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          "$apksigner" verify --print-certs source/Tai-Video-Local-2.0.0-alpha.6/apk/*.apk | tee certs.txt
+          grep -qi "$SIGNING_CERT_SHA256" certs.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: Tai-Video-Local-v2.0.0-alpha.8-arm64-v8a
+          name: Tai-Video-Local-v2.0.0-alpha.8-arm64-v8a${{ steps.signing.outputs.suffix }}
           path: source/Tai-Video-Local-2.0.0-alpha.6/apk/*.apk
           if-no-files-found: error
