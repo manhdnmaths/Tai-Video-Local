@@ -1,0 +1,183 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index d3cae9e..67f33a5 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -47,7 +47,7 @@ android {
+         applicationId = "vn.thanglong.taiyoutubelocal"
+         minSdk = 24
+         targetSdk = 35
+-        versionCode = 200_000_220
++        versionCode = 200_000_230
+         check(versionCode == currentVersionCode)
+ 
+         versionName = baseVersionName
+diff --git a/app/src/main/java/com/junkfood/seal/SubtitleViewerActivity.kt b/app/src/main/java/com/junkfood/seal/SubtitleViewerActivity.kt
+index 3907bae..162c286 100644
+--- a/app/src/main/java/com/junkfood/seal/SubtitleViewerActivity.kt
++++ b/app/src/main/java/com/junkfood/seal/SubtitleViewerActivity.kt
+@@ -1,5 +1,7 @@
+ package com.junkfood.seal
+ 
++import android.content.ClipData
++import android.content.ComponentName
+ import android.content.Context
+ import android.content.Intent
+ import android.net.Uri
+@@ -11,11 +13,14 @@ import androidx.activity.enableEdgeToEdge
+ import androidx.compose.foundation.layout.Column
+ import androidx.compose.foundation.layout.PaddingValues
+ import androidx.compose.foundation.layout.fillMaxSize
++import androidx.compose.foundation.layout.fillMaxWidth
++import androidx.compose.foundation.layout.navigationBarsPadding
+ import androidx.compose.foundation.layout.padding
+ import androidx.compose.foundation.lazy.LazyColumn
+ import androidx.compose.foundation.lazy.items
+ import androidx.compose.foundation.text.selection.SelectionContainer
+ import androidx.compose.material.icons.Icons
++import androidx.compose.material.icons.outlined.AutoAwesome
+ import androidx.compose.material.icons.outlined.ContentCopy
+ import androidx.compose.material.icons.outlined.Share
+ import androidx.compose.material3.ExperimentalMaterial3Api
+@@ -40,12 +45,15 @@ import androidx.compose.ui.res.stringResource
+ import androidx.compose.ui.text.AnnotatedString
+ import androidx.compose.ui.text.style.TextOverflow
+ import androidx.compose.ui.unit.dp
++import androidx.core.content.FileProvider
+ import androidx.documentfile.provider.DocumentFile
+ import com.junkfood.seal.ui.common.LocalDarkTheme
+ import com.junkfood.seal.ui.common.SettingsProvider
+ import com.junkfood.seal.ui.component.BackButton
++import com.junkfood.seal.ui.component.FilledButtonWithIcon
+ import com.junkfood.seal.ui.theme.SealTheme
+ import com.junkfood.seal.util.FileUtil
++import com.junkfood.seal.util.FileUtil.getFileProvider
+ import com.junkfood.seal.util.PreferenceUtil
+ import com.junkfood.seal.util.SubtitleText
+ import com.junkfood.seal.util.makeToast
+@@ -61,6 +69,9 @@ class SubtitleViewerActivity : ComponentActivity() {
+     companion object {
+         private const val SCHEME = "subtitle"
+ 
++        /** Intents fail at around 1 MB, so longer text is sent as a file. */
++        private const val MAX_SHARED_CHARS = 100_000
++
+         // The path goes in the data URI: pending intents that differ only in extras are merged.
+         fun createIntent(context: Context, path: String): Intent =
+             Intent(context, SubtitleViewerActivity::class.java)
+@@ -100,6 +111,7 @@ class SubtitleViewerActivity : ComponentActivity() {
+                                     Intent.createChooser(intent, getString(R.string.share))
+                                 )
+                         },
++                        onSummarize = { summarize(nameOf(path), it) },
+                         onBack = { finish() },
+                     )
+                 }
+@@ -107,6 +119,41 @@ class SubtitleViewerActivity : ComponentActivity() {
+         }
+     }
+ 
++    /** Offers the spoken text, with a request to summarize it, to an assistant app. */
++    private fun summarize(name: String, content: String) {
++        val text = SubtitleText.toPlainText(content)
++        val prompt = getString(R.string.subtitle_summary_prompt)
++        val intent = Intent(Intent.ACTION_SEND).setType("text/plain")
++        runCatching {
++                if (text.length <= MAX_SHARED_CHARS) {
++                    intent.putExtra(Intent.EXTRA_TEXT, "$prompt\n\n$text")
++                } else {
++                    val directory = File(cacheDir, "shared_subtitles")
++                    directory.deleteRecursively()
++                    directory.mkdirs()
++                    val file = File(directory, name.substringBeforeLast('.') + ".txt")
++                    file.writeText(text)
++                    val uri = FileProvider.getUriForFile(this, getFileProvider(), file)
++                    intent
++                        .putExtra(Intent.EXTRA_TEXT, prompt)
++                        .putExtra(Intent.EXTRA_STREAM, uri)
++                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
++                    intent.clipData = ClipData.newRawUri(null, uri)
++                }
++                // This app accepts shared text too, but only to look for links.
++                val ownTargets =
++                    arrayOf(
++                        ComponentName(this, MainActivity::class.java),
++                        ComponentName(this, QuickDownloadActivity::class.java),
++                    )
++                startActivity(
++                    Intent.createChooser(intent, getString(R.string.subtitle_summarize))
++                        .putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, ownTargets)
++                )
++            }
++            .onFailure { makeToast(R.string.subtitle_share_failed) }
++    }
++
+     private fun isContentUri(path: String) = path.startsWith("content://")
+ 
+     private fun read(path: String): String =
+@@ -128,6 +175,7 @@ private fun SubtitleViewerPage(
+     name: String,
+     content: Result<String>?,
+     onShare: () -> Unit,
++    onSummarize: (String) -> Unit,
+     onBack: () -> Unit,
+ ) {
+     val context = androidx.compose.ui.platform.LocalContext.current
+@@ -171,6 +219,20 @@ private fun SubtitleViewerPage(
+                 },
+             )
+         },
++        bottomBar = {
++            FilledButtonWithIcon(
++                modifier =
++                    Modifier.fillMaxWidth()
++                        .navigationBarsPadding()
++                        .padding(horizontal = 16.dp, vertical = 8.dp),
++                onClick = {
++                    val raw = content?.getOrNull()
++                    if (!raw.isNullOrBlank()) onSummarize(raw)
++                },
++                icon = Icons.Outlined.AutoAwesome,
++                text = stringResource(R.string.subtitle_summarize),
++            )
++        },
+     ) { padding ->
+         Column(Modifier.padding(padding)) {
+             FilterChip(
+diff --git a/app/src/main/res/values-vi/strings.xml b/app/src/main/res/values-vi/strings.xml
+index 5c20582..ecae7de 100644
+--- a/app/src/main/res/values-vi/strings.xml
++++ b/app/src/main/res/values-vi/strings.xml
+@@ -29,6 +29,9 @@
+     <string name="subtitle_too_long">Phụ đề quá dài để sao chép. Hãy dùng nút chia sẻ.</string>
+     <string name="subtitle_copy">Sao chép phụ đề</string>
+     <string name="subtitle_text_only">Chỉ hiện lời, ẩn mốc thời gian</string>
++    <string name="subtitle_summarize">Tóm tắt bằng AI</string>
++    <string name="subtitle_summary_prompt">Hãy tóm tắt bằng tiếng Việt nội dung video dưới đây: nêu ý chính theo gạch đầu dòng, rồi kết luận ngắn gọn. Đây là phụ đề của video, có thể có lỗi nhận dạng giọng nói.</string>
++    <string name="subtitle_share_failed">Không chia sẻ được. Hãy dùng nút sao chép.</string>
+     <string name="no_separate_subtitles">Không tìm thấy phụ đề ở ngôn ngữ đã chọn. Hãy thử “Tất cả phụ đề có sẵn”.</string>
+     <string name="video_directory">Thư mục video</string>
+     <string name="thumbnail_directory">Thư mục ảnh thumbnail (JPG/PNG)</string>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index c94bd9f..eb22a5e 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -28,6 +28,9 @@
+     <string name="subtitle_too_long">Too long to copy. Use the share button.</string>
+     <string name="subtitle_copy">Copy subtitles</string>
+     <string name="subtitle_text_only">Text only, no timestamps</string>
++    <string name="subtitle_summarize">Summarize with AI</string>
++    <string name="subtitle_summary_prompt">Summarize the video below: list the main points as bullets, then give a short conclusion. This is the video\'s subtitle text and may contain speech recognition errors.</string>
++    <string name="subtitle_share_failed">Could not share. Use the copy button.</string>
+     <string name="no_separate_subtitles">No subtitles found in the chosen languages. Try “All available subtitles”.</string>
+     <string name="app_name" translatable="false">Tải Video Local</string>
+     <string name="video_directory">Video folder</string>
+diff --git a/buildSrc/src/main/kotlin/Version.kt b/buildSrc/src/main/kotlin/Version.kt
+index 538263d..411f92d 100644
+--- a/buildSrc/src/main/kotlin/Version.kt
++++ b/buildSrc/src/main/kotlin/Version.kt
+@@ -57,4 +57,4 @@ private const val BETA = VARIANT * 2
+ private const val RELEASE_CANDIDATE = VARIANT * 3
+ 
+ val currentVersion: Version =
+-    Version.Alpha(versionMajor = 2, versionMinor = 0, versionPatch = 0, versionBuild = 12)
++    Version.Alpha(versionMajor = 2, versionMinor = 0, versionPatch = 0, versionBuild = 13)
