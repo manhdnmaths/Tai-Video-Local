@@ -1,0 +1,297 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index ceb8e9a..fb99a6a 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -47,7 +47,7 @@ android {
+         applicationId = "vn.thanglong.taiyoutubelocal"
+         minSdk = 24
+         targetSdk = 35
+-        versionCode = 200_000_160
++        versionCode = 200_000_170
+         check(versionCode == currentVersionCode)
+ 
+         versionName = baseVersionName
+diff --git a/app/src/main/java/com/junkfood/seal/download/DownloaderV2.kt b/app/src/main/java/com/junkfood/seal/download/DownloaderV2.kt
+index 4713d4d..021033f 100644
+--- a/app/src/main/java/com/junkfood/seal/download/DownloaderV2.kt
++++ b/app/src/main/java/com/junkfood/seal/download/DownloaderV2.kt
+@@ -239,6 +239,8 @@ class DownloaderV2Impl(private val appContext: Context) : DownloaderV2, KoinComp
+         check(downloadState == Idle)
+         if (type is TypeInfo.CustomCommand) {
+             execute()
++        } else if (preferences.subtitlesOnly) {
++            downloadState = ReadyWithInfo
+         } else {
+             fetchInfo()
+         }
+@@ -279,35 +281,41 @@ class DownloaderV2Impl(private val appContext: Context) : DownloaderV2, KoinComp
+     }
+ 
+     private fun Task.download() {
+-        check(downloadState == ReadyWithInfo && info != null)
++        check(downloadState == ReadyWithInfo && (info != null || preferences.subtitlesOnly))
+         if (type is TypeInfo.CustomCommand) {
+             execute()
+             return
+         }
+         scope
+             .launch(Dispatchers.Default) {
+-                DownloadUtil.downloadVideo(
+-                        videoInfo = info,
+-                        taskId = id,
+-                        downloadPreferences = preferences,
+-                        progressCallback = { progressPercentage, _, text ->
+-                            val progress = progressPercentage / 100f
+-                            when (val preState = downloadState) {
+-                                is Running -> {
+-                                    downloadState =
+-                                        preState.copy(progress = progress, progressText = text)
+-                                    NotificationUtil.notifyProgress(
+-                                        notificationId = notificationId,
+-                                        progress = progressPercentage.toInt(),
+-                                        text = text,
+-                                        title = viewState.title,
+-                                        taskId = id,
+-                                    )
+-                                }
+-                                else -> {}
+-                            }
+-                        },
+-                    )
++                val progressCallback: (Float, Long, String) -> Unit = { progressPercentage, _, text ->
++                    val progress = progressPercentage / 100f
++                    when (val preState = downloadState) {
++                        is Running -> {
++                            downloadState = preState.copy(progress = progress, progressText = text)
++                            NotificationUtil.notifyProgress(
++                                notificationId = notificationId,
++                                progress = progressPercentage.toInt(),
++                                text = text,
++                                title = viewState.title,
++                                taskId = id,
++                            )
++                        }
++                        else -> {}
++                    }
++                }
++                val result =
++                    if (preferences.subtitlesOnly) {
++                        DownloadUtil.downloadSubtitles(url, id, preferences, progressCallback)
++                    } else {
++                        DownloadUtil.downloadVideo(
++                            videoInfo = info,
++                            taskId = id,
++                            downloadPreferences = preferences,
++                            progressCallback = progressCallback,
++                        )
++                    }
++                result
+                     .onSuccess { pathList ->
+                         downloadState = Completed(pathList.firstOrNull())
+ 
+@@ -340,7 +348,7 @@ class DownloaderV2Impl(private val appContext: Context) : DownloaderV2, KoinComp
+                         downloadState = Error(throwable = throwable, action = Download)
+                         NotificationUtil.notifyError(
+                             title = viewState.title,
+-                            textId = R.string.fetch_info_error_msg,
++                            textId = R.string.download_error_msg,
+                             notificationId = notificationId,
+                             report = throwable.stackTraceToString(),
+                         )
+diff --git a/app/src/main/java/com/junkfood/seal/ui/page/downloadv2/configure/DownloadDialogV2.kt b/app/src/main/java/com/junkfood/seal/ui/page/downloadv2/configure/DownloadDialogV2.kt
+index 2d1e1ef..b4c0bf4 100644
+--- a/app/src/main/java/com/junkfood/seal/ui/page/downloadv2/configure/DownloadDialogV2.kt
++++ b/app/src/main/java/com/junkfood/seal/ui/page/downloadv2/configure/DownloadDialogV2.kt
+@@ -379,19 +379,22 @@ private fun DownloadDialogContent(
+                         onActionPost = { onActionPost(it) },
+                     )
+                 } else {
+-                    ConfigurePagePlaylistVariant(
+-                        initialDownloadType = config.downloadType ?: Video,
+-                        preferences = preferences,
+-                        onPreferencesUpdate = onPreferencesUpdate,
+-                        onPresetEdit = onPresetEdit,
+-                        onDismissRequest = { onActionPost(Action.HideSheet) },
+-                    ) {
+-                        onActionPost(
+-                            Action.DownloadWithPreset(
+-                                urlList = state.urlList,
+-                                preferences = preferences.copy(extractAudio = it == Audio),
++                    Column {
++                        SubtitleOnlyButton(state.urlList, preferences, onActionPost)
++                        ConfigurePagePlaylistVariant(
++                            initialDownloadType = config.downloadType ?: Video,
++                            preferences = preferences,
++                            onPreferencesUpdate = onPreferencesUpdate,
++                            onPresetEdit = onPresetEdit,
++                            onDismissRequest = { onActionPost(Action.HideSheet) },
++                        ) {
++                            onActionPost(
++                                Action.DownloadWithPreset(
++                                    urlList = state.urlList,
++                                    preferences = preferences.copy(extractAudio = it == Audio),
++                                )
+                             )
+-                        )
++                        }
+                     }
+                 }
+             }
+@@ -624,6 +627,8 @@ private fun ConfigurePage(
+         var expanded by remember { mutableStateOf(false) }
+         ExpandableTitle(expanded = expanded, onClick = { expanded = true }) { settingChips() }
+ 
++        SubtitleOnlyButton(listOf(url), preferences, onActionPost)
++
+         ActionButtons(
+             modifier = Modifier.padding(horizontal = 20.dp),
+             canProceed = canProceed,
+@@ -678,6 +683,28 @@ private fun ConfigurePage(
+     }
+ }
+ 
++@Composable
++private fun SubtitleOnlyButton(
++    urls: List<String>,
++    preferences: DownloadUtil.DownloadPreferences,
++    onActionPost: (Action) -> Unit,
++) {
++    FilledTonalButton(
++        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
++        enabled = urls.any { it.isNotBlank() },
++        onClick = {
++            onActionPost(
++                Action.DownloadWithPreset(
++                    urlList = urls,
++                    preferences = preferences.copy(subtitlesOnly = true, downloadPlaylist = false),
++                )
++            )
++        },
++    ) {
++        Text(stringResource(R.string.download_subtitles_only))
++    }
++}
++
+ @Composable
+ fun ConfigurePagePlaylistVariant(
+     modifier: Modifier = Modifier,
+diff --git a/app/src/main/java/com/junkfood/seal/util/DownloadUtil.kt b/app/src/main/java/com/junkfood/seal/util/DownloadUtil.kt
+index ff3a4dc..0de24a0 100644
+--- a/app/src/main/java/com/junkfood/seal/util/DownloadUtil.kt
++++ b/app/src/main/java/com/junkfood/seal/util/DownloadUtil.kt
+@@ -42,7 +42,9 @@ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.withContext
+ import kotlinx.serialization.Serializable
+ import kotlinx.serialization.json.Json
++import java.io.File
+ import java.util.Locale
++import java.util.UUID
+ 
+ object DownloadUtil {
+ 
+@@ -239,6 +241,7 @@ object DownloadUtil {
+         val forceIpv4: Boolean,
+         val mergeAudioStream: Boolean,
+         val mergeToMkv: Boolean,
++        val subtitlesOnly: Boolean = false,
+     ) {
+         companion object {
+             val EMPTY =
+@@ -656,6 +659,64 @@ object DownloadUtil {
+             )
+         }
+ 
++    @CheckResult
++    fun downloadSubtitles(
++        url: String,
++        taskId: String,
++        preferences: DownloadPreferences,
++        progressCallback: ((Float, Long, String) -> Unit)?,
++    ): Result<List<String>> = runCatching {
++        // Stage separately so success is based on files from this task, not old downloads.
++        val staging = File(context.cacheDir, "subtitles-${UUID.randomUUID()}")
++        check(staging.mkdir())
++        try {
++            with(preferences) {
++                val request = YoutubeDLRequest(url).apply {
++                    addOption("--skip-download")
++                    addOption("--no-playlist")
++                    addOption("--ignore-no-formats-error")
++                    addOption("--write-subs")
++                    addOption("--write-auto-subs")
++                    addOption("--extractor-args", "youtube:skip=translated_subs")
++                    addOption("--sub-langs", "all,-live_chat")
++                    when (convertSubtitle) {
++                        CONVERT_ASS -> addOption("--convert-subs", "ass")
++                        CONVERT_SRT -> addOption("--convert-subs", "srt")
++                        CONVERT_VTT -> addOption("--convert-subs", "vtt")
++                        CONVERT_LRC -> addOption("--convert-subs", "lrc")
++                    }
++                    addOption("-P", staging.absolutePath)
++                    addOption("-o", OUTPUT_TEMPLATE_ID)
++                    if (cookies) enableCookies(userAgentString)
++                    if (proxy) enableProxy(proxyUrl)
++                    if (forceIpv4) addOption("-4")
++                    if (restrictFilenames) addOption("--restrict-filenames")
++                }
++                YoutubeDL.getInstance().execute(request, taskId, progressCallback)
++                val files = staging.listFiles().orEmpty().filter { it.isFile }
++                if (files.isEmpty()) error(context.getString(R.string.no_separate_subtitles))
++                val paths =
++                    if (sdcard) {
++                        moveFilesToSdcard(staging, sdcardUri).getOrThrow().also {
++                            if (it.size != files.size)
++                                error(context.getString(R.string.download_error_msg))
++                        }
++                    } else {
++                        val directory =
++                            File(if (privateDirectory) App.privateDownloadDir else App.subtitleDownloadDir)
++                        files.map { file ->
++                            val target = File(directory, file.name)
++                            if (!target.isFile) file.copyTo(target)
++                            target.absolutePath
++                        }
++                    }
++                if (privateMode) emptyList() else paths
++            }
++        } finally {
++            staging.deleteRecursively()
++        }
++    }
++
+     @CheckResult
+     fun downloadVideo(
+         videoInfo: VideoInfo? = null,
+diff --git a/app/src/main/res/values-vi/strings.xml b/app/src/main/res/values-vi/strings.xml
+index 11be7cd..28e99bf 100644
+--- a/app/src/main/res/values-vi/strings.xml
++++ b/app/src/main/res/values-vi/strings.xml
+@@ -1,5 +1,7 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
++    <string name="download_subtitles_only">Chỉ tải phụ đề</string>
++    <string name="no_separate_subtitles">Không tải được phụ đề rời từ liên kết này.</string>
+     <string name="video_directory">Thư mục video</string>
+     <string name="thumbnail_directory">Thư mục ảnh thumbnail (JPG/PNG)</string>
+     <string name="subtitle_directory">Thư mục phụ đề (SRT/VTT/ASS)</string>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 9513722..f494c07 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -1,4 +1,6 @@
+ <resources>
++    <string name="download_subtitles_only">Download subtitles only</string>
++    <string name="no_separate_subtitles">No separate subtitles were downloaded for this link.</string>
+     <string name="app_name" translatable="false">Tải Video Local</string>
+     <string name="video_directory">Video folder</string>
+     <string name="thumbnail_directory">Thumbnail folder (JPG/PNG)</string>
+diff --git a/buildSrc/src/main/kotlin/Version.kt b/buildSrc/src/main/kotlin/Version.kt
+index 2aa5fb6..e603d59 100644
+--- a/buildSrc/src/main/kotlin/Version.kt
++++ b/buildSrc/src/main/kotlin/Version.kt
+@@ -57,4 +57,4 @@ private const val BETA = VARIANT * 2
+ private const val RELEASE_CANDIDATE = VARIANT * 3
+ 
+ val currentVersion: Version =
+-    Version.Alpha(versionMajor = 2, versionMinor = 0, versionPatch = 0, versionBuild = 6)
++    Version.Alpha(versionMajor = 2, versionMinor = 0, versionPatch = 0, versionBuild = 7)

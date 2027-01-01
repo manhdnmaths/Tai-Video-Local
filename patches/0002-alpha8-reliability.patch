@@ -1,0 +1,1062 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index fb99a6a..c93c26b 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -47,7 +47,7 @@ android {
+         applicationId = "vn.thanglong.taiyoutubelocal"
+         minSdk = 24
+         targetSdk = 35
+-        versionCode = 200_000_170
++        versionCode = 200_000_180
+         check(versionCode == currentVersionCode)
+ 
+         versionName = baseVersionName
+diff --git a/app/src/main/java/com/junkfood/seal/App.kt b/app/src/main/java/com/junkfood/seal/App.kt
+index 5036ee8..e76ab2a 100644
+--- a/app/src/main/java/com/junkfood/seal/App.kt
++++ b/app/src/main/java/com/junkfood/seal/App.kt
+@@ -40,10 +40,8 @@ import com.junkfood.seal.util.SDCARD_URI
+ import com.junkfood.seal.util.UpdateUtil
+ import com.junkfood.seal.util.VIDEO_DIRECTORY
+ import com.junkfood.seal.util.YT_DLP_VERSION
++import com.junkfood.seal.util.YtDlpEngine
+ import com.tencent.mmkv.MMKV
+-import com.yausername.aria2c.Aria2c
+-import com.yausername.ffmpeg.FFmpeg
+-import com.yausername.youtubedl_android.YoutubeDL
+ import java.io.File
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.Dispatchers
+@@ -90,9 +88,7 @@ class App : Application() {
+ 
+         applicationScope.launch((Dispatchers.IO)) {
+             try {
+-                YoutubeDL.init(this@App)
+-                FFmpeg.init(this@App)
+-                Aria2c.init(this@App)
++                YtDlpEngine.ensureReady()
+                 DownloadUtil.getCookiesContentFromDatabase().getOrNull()?.let {
+                     FileUtil.writeContentToFile(it, getCookiesFile())
+                 }
+diff --git a/app/src/main/java/com/junkfood/seal/download/DownloaderV2.kt b/app/src/main/java/com/junkfood/seal/download/DownloaderV2.kt
+index 021033f..5394dc4 100644
+--- a/app/src/main/java/com/junkfood/seal/download/DownloaderV2.kt
++++ b/app/src/main/java/com/junkfood/seal/download/DownloaderV2.kt
+@@ -20,7 +20,9 @@ import com.junkfood.seal.download.Task.RestartableAction.Download
+ import com.junkfood.seal.download.Task.RestartableAction.FetchInfo
+ import com.junkfood.seal.download.Task.TypeInfo
+ import com.junkfood.seal.util.DownloadUtil
++import com.junkfood.seal.util.DownloadErrorHint
+ import com.junkfood.seal.util.FileUtil
++import com.junkfood.seal.util.FileUtil.getFileName
+ import com.junkfood.seal.util.NotificationUtil
+ import com.junkfood.seal.util.PreferenceUtil
+ import com.junkfood.seal.util.VideoInfo
+@@ -158,12 +160,19 @@ class DownloaderV2Impl(private val appContext: Context) : DownloaderV2, KoinComp
+     }
+ 
+     override fun enqueue(task: Task) {
+-        taskStateMap +=
+-            task to Task.State(Idle, null, Task.ViewState(url = task.url, title = task.url))
++        enqueue(task, Task.State(Idle, null, Task.ViewState(url = task.url, title = task.url)))
+     }
+ 
+     override fun enqueue(task: Task, state: Task.State) {
+-        taskStateMap += task to state
++        // The same link with the same options is the same task: starting it again while it runs
++        // would fail with "Process ID already exists".
++        when (taskStateMap[task]?.downloadState) {
++            is FetchingInfo,
++            is Running,
++            Idle,
++            ReadyWithInfo -> return
++            else -> taskStateMap += task to state
++        }
+     }
+ 
+     /**
+@@ -271,7 +280,7 @@ class DownloaderV2Impl(private val appContext: Context) : DownloaderV2, KoinComp
+                         task.downloadState = Error(throwable = throwable, action = FetchInfo)
+                         NotificationUtil.notifyError(
+                             title = viewState.title,
+-                            textId = R.string.download_error_msg,
++                            textId = DownloadErrorHint.from(throwable.message) ?: R.string.download_error_msg,
+                             notificationId = notificationId,
+                             report = throwable.stackTraceToString(),
+                         )
+@@ -317,6 +326,12 @@ class DownloaderV2Impl(private val appContext: Context) : DownloaderV2, KoinComp
+                     }
+                 result
+                     .onSuccess { pathList ->
++                        if (preferences.subtitlesOnly) {
++                            // No info was fetched, so the card still shows the bare link.
++                            pathList.firstOrNull()?.let {
++                                viewState = viewState.copy(title = it.getFileName())
++                            }
++                        }
+                         downloadState = Completed(pathList.firstOrNull())
+ 
+                         val text =
+@@ -348,7 +363,7 @@ class DownloaderV2Impl(private val appContext: Context) : DownloaderV2, KoinComp
+                         downloadState = Error(throwable = throwable, action = Download)
+                         NotificationUtil.notifyError(
+                             title = viewState.title,
+-                            textId = R.string.download_error_msg,
++                            textId = DownloadErrorHint.from(throwable.message) ?: R.string.download_error_msg,
+                             notificationId = notificationId,
+                             report = throwable.stackTraceToString(),
+                         )
+@@ -389,7 +404,14 @@ class DownloaderV2Impl(private val appContext: Context) : DownloaderV2, KoinComp
+             is DownloadState.Restartable -> {
+                 downloadState =
+                     when (preState.action) {
+-                        Download -> ReadyWithInfo
++                        // Custom commands, and tasks that never got their info, start from scratch.
++                        Download ->
++                            if (
++                                type !is TypeInfo.CustomCommand &&
++                                    (info != null || preferences.subtitlesOnly)
++                            )
++                                ReadyWithInfo
++                            else Idle
+                         FetchInfo -> Idle
+                     }
+             }
+@@ -438,7 +460,7 @@ class DownloaderV2Impl(private val appContext: Context) : DownloaderV2, KoinComp
+                         downloadState = Error(throwable = throwable, action = Download)
+                         NotificationUtil.notifyError(
+                             title = viewState.title,
+-                            textId = R.string.fetch_info_error_msg,
++                            textId = DownloadErrorHint.from(throwable.message) ?: R.string.download_error_msg,
+                             notificationId = notificationId,
+                             report = throwable.stackTraceToString(),
+                         )
+diff --git a/app/src/main/java/com/junkfood/seal/ui/page/downloadv2/ActionSheet.kt b/app/src/main/java/com/junkfood/seal/ui/page/downloadv2/ActionSheet.kt
+index 29f2bc0..f8e02b1 100644
+--- a/app/src/main/java/com/junkfood/seal/ui/page/downloadv2/ActionSheet.kt
++++ b/app/src/main/java/com/junkfood/seal/ui/page/downloadv2/ActionSheet.kt
+@@ -68,6 +68,7 @@ import com.junkfood.seal.ui.component.SealModalBottomSheet
+ import com.junkfood.seal.ui.page.downloadv2.configure.PreferencesMock
+ import com.junkfood.seal.ui.theme.ErrorTonalPalettes
+ import com.junkfood.seal.ui.theme.SealTheme
++import com.junkfood.seal.util.DownloadErrorHint
+ import com.junkfood.seal.util.Format
+ import com.junkfood.seal.util.toBitrateText
+ import com.junkfood.seal.util.toDurationText
+@@ -230,6 +231,16 @@ fun Title(imageModel: Any?, title: String, author: String, downloadState: Downlo
+             Spacer(Modifier.height(8.dp))
+ 
+             ListItemStateText(downloadState = downloadState)
++            if (downloadState is Error) {
++                DownloadErrorHint.from(downloadState.throwable.message)?.let {
++                    Text(
++                        text = stringResource(it),
++                        style = MaterialTheme.typography.bodySmall,
++                        color = MaterialTheme.colorScheme.error,
++                        modifier = Modifier.padding(top = 4.dp),
++                    )
++                }
++            }
+         }
+     }
+ }
+diff --git a/app/src/main/java/com/junkfood/seal/ui/page/downloadv2/configure/DownloadDialogV2.kt b/app/src/main/java/com/junkfood/seal/ui/page/downloadv2/configure/DownloadDialogV2.kt
+index b4c0bf4..3559c3e 100644
+--- a/app/src/main/java/com/junkfood/seal/ui/page/downloadv2/configure/DownloadDialogV2.kt
++++ b/app/src/main/java/com/junkfood/seal/ui/page/downloadv2/configure/DownloadDialogV2.kt
+@@ -50,6 +50,7 @@ import androidx.compose.material.icons.outlined.MoreVert
+ import androidx.compose.material.icons.outlined.NewLabel
+ import androidx.compose.material.icons.outlined.SettingsSuggest
+ import androidx.compose.material.icons.outlined.VideoFile
++import androidx.compose.material3.AlertDialog
+ import androidx.compose.material3.Button
+ import androidx.compose.material3.ButtonDefaults
+ import androidx.compose.material3.CircularProgressIndicator
+@@ -94,6 +95,8 @@ import com.junkfood.seal.R
+ import com.junkfood.seal.ui.common.HapticFeedback.longPressHapticFeedback
+ import com.junkfood.seal.ui.common.motion.materialSharedAxisX
+ import com.junkfood.seal.ui.component.ButtonChip
++import com.junkfood.seal.ui.component.CheckBoxItem
++import com.junkfood.seal.ui.component.DismissButton
+ import com.junkfood.seal.ui.component.DrawerSheetSubtitle
+ import com.junkfood.seal.ui.component.OutlinedButtonWithIcon
+ import com.junkfood.seal.ui.component.SealModalBottomSheet
+@@ -123,6 +126,7 @@ import com.junkfood.seal.util.AUDIO_QUALITY
+ import com.junkfood.seal.util.COOKIES
+ import com.junkfood.seal.util.CUSTOM_COMMAND
+ import com.junkfood.seal.util.DatabaseUtil
++import com.junkfood.seal.util.DownloadErrorHint
+ import com.junkfood.seal.util.DownloadType
+ import com.junkfood.seal.util.DownloadType.Audio
+ import com.junkfood.seal.util.DownloadType.Command
+@@ -135,8 +139,12 @@ import com.junkfood.seal.util.PreferenceStrings
+ import com.junkfood.seal.util.PreferenceUtil
+ import com.junkfood.seal.util.PreferenceUtil.getBoolean
+ import com.junkfood.seal.util.PreferenceUtil.updateBoolean
++import com.junkfood.seal.util.PreferenceUtil.getString
+ import com.junkfood.seal.util.PreferenceUtil.updateInt
++import com.junkfood.seal.util.PreferenceUtil.updateString
+ import com.junkfood.seal.util.SUBTITLE
++import com.junkfood.seal.util.SUBTITLE_ONLY_SELECTION
++import com.junkfood.seal.util.SubtitleSelection
+ import com.junkfood.seal.util.TEMPLATE_ID
+ import com.junkfood.seal.util.THUMBNAIL
+ import com.junkfood.seal.util.ToastUtil
+@@ -301,6 +309,14 @@ private fun ErrorPage(modifier: Modifier = Modifier, state: Error, onActionPost:
+             style = MaterialTheme.typography.titleMedium,
+             modifier = Modifier.padding(top = 12.dp),
+         )
++        DownloadErrorHint.from(state.throwable.message)?.let {
++            Text(
++                text = stringResource(it),
++                style = MaterialTheme.typography.bodyMedium,
++                textAlign = TextAlign.Center,
++                modifier = Modifier.padding(top = 12.dp).padding(horizontal = 20.dp),
++            )
++        }
+         Text(
+             text = state.throwable.message.toString(),
+             style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+@@ -314,7 +330,9 @@ private fun ErrorPage(modifier: Modifier = Modifier, state: Error, onActionPost:
+         )
+ 
+         Row(modifier = Modifier) {
+-            FilledTonalButton(onClick = { onActionPost(state.action) }) { Text("Retry") }
++            FilledTonalButton(onClick = { onActionPost(state.action) }) {
++                Text(stringResource(R.string.retry_download))
++            }
+             Spacer(Modifier.width(8.dp))
+             Button(
+                 onClick = {
+@@ -689,20 +707,92 @@ private fun SubtitleOnlyButton(
+     preferences: DownloadUtil.DownloadPreferences,
+     onActionPost: (Action) -> Unit,
+ ) {
++    var showDialog by remember { mutableStateOf(false) }
+     FilledTonalButton(
+         modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
+         enabled = urls.any { it.isNotBlank() },
+-        onClick = {
++        onClick = { showDialog = true },
++    ) {
++        Text(stringResource(R.string.download_subtitles_only))
++    }
++    if (showDialog) {
++        SubtitleSelectionDialog(onDismissRequest = { showDialog = false }) { selection ->
++            showDialog = false
+             onActionPost(
+                 Action.DownloadWithPreset(
+                     urlList = urls,
+-                    preferences = preferences.copy(subtitlesOnly = true, downloadPlaylist = false),
++                    preferences =
++                        preferences.copy(
++                            subtitlesOnly = true,
++                            downloadPlaylist = false,
++                            subtitleLanguage = selection.toLanguageOption(),
++                            autoTranslatedSubtitles = selection.includeTranslations,
++                        ),
+                 )
+             )
+-        },
+-    ) {
+-        Text(stringResource(R.string.download_subtitles_only))
++        }
++    }
++}
++
++@Composable
++private fun SubtitleSelectionDialog(
++    onDismissRequest: () -> Unit,
++    onConfirm: (SubtitleSelection) -> Unit,
++) {
++    var selection by remember {
++        mutableStateOf(SubtitleSelection.decode(SUBTITLE_ONLY_SELECTION.getString()))
+     }
++    AlertDialog(
++        onDismissRequest = onDismissRequest,
++        title = { Text(stringResource(R.string.download_subtitles_only)) },
++        text = {
++            Column(Modifier.verticalScroll(rememberScrollState())) {
++                Text(stringResource(R.string.subtitle_only_desc))
++                CheckBoxItem(
++                    text = stringResource(R.string.subtitle_vietnamese),
++                    checked = selection.vietnamese && !selection.all,
++                ) {
++                    selection = selection.copy(vietnamese = it, all = false)
++                }
++                CheckBoxItem(
++                    text = stringResource(R.string.subtitle_english),
++                    checked = selection.english && !selection.all,
++                ) {
++                    selection = selection.copy(english = it, all = false)
++                }
++                CheckBoxItem(
++                    text = stringResource(R.string.subtitle_original),
++                    checked = selection.original && !selection.all,
++                ) {
++                    selection = selection.copy(original = it, all = false)
++                }
++                CheckBoxItem(
++                    text = stringResource(R.string.subtitle_all),
++                    checked = selection.all,
++                ) {
++                    selection =
++                        SubtitleSelection(
++                            vietnamese = !it,
++                            english = false,
++                            original = false,
++                            all = it,
++                        )
++                }
++            }
++        },
++        confirmButton = {
++            Button(
++                enabled = !selection.isEmpty,
++                onClick = {
++                    SUBTITLE_ONLY_SELECTION.updateString(selection.encode())
++                    onConfirm(selection)
++                },
++            ) {
++                Text(stringResource(R.string.start_download))
++            }
++        },
++        dismissButton = { DismissButton { onDismissRequest() } },
++    )
+ }
+ 
+ @Composable
+diff --git a/app/src/main/java/com/junkfood/seal/ui/page/downloadv2/configure/DownloadDialogViewModel.kt b/app/src/main/java/com/junkfood/seal/ui/page/downloadv2/configure/DownloadDialogViewModel.kt
+index 29b9714..0dd54f1 100644
+--- a/app/src/main/java/com/junkfood/seal/ui/page/downloadv2/configure/DownloadDialogViewModel.kt
++++ b/app/src/main/java/com/junkfood/seal/ui/page/downloadv2/configure/DownloadDialogViewModel.kt
+@@ -121,6 +121,7 @@ class DownloadDialogViewModel(private val downloader: DownloaderV2) : ViewModel(
+             viewModelScope.launch(Dispatchers.IO) {
+                 DownloadUtil.getPlaylistOrVideoInfo(
+                         playlistURL = url,
++                        taskKey = "FetchPlaylist_$url",
+                         downloadPreferences = preferences,
+                     )
+                     .onSuccess { info ->
+diff --git a/app/src/main/java/com/junkfood/seal/util/DownloadErrorHint.kt b/app/src/main/java/com/junkfood/seal/util/DownloadErrorHint.kt
+new file mode 100644
+index 0000000..122155c
+--- /dev/null
++++ b/app/src/main/java/com/junkfood/seal/util/DownloadErrorHint.kt
+@@ -0,0 +1,70 @@
++package com.junkfood.seal.util
++
++import androidx.annotation.StringRes
++import com.junkfood.seal.R
++
++/** Turns yt-dlp's error output into something the user can act on. */
++object DownloadErrorHint {
++
++    private val outdatedEngineMarkers =
++        listOf(
++            "confirm you are on the latest version",
++            "unable to extract",
++            "signature extraction failed",
++            "nsig extraction failed",
++            "challenge solving failed",
++            "http error 403",
++            "requested format is not available",
++            "only images are available",
++            "the page needs to be reloaded",
++            "no such option",
++        )
++
++    // The first match wins, so specific causes come before general ones.
++    private val hints: List<Pair<Int, List<String>>> =
++        listOf(
++            R.string.error_hint_login to
++                listOf(
++                    "sign in to confirm",
++                    "login required",
++                    "log in",
++                    "use --cookies",
++                    "private video",
++                    "video is private",
++                    "members-only",
++                    "join this channel",
++                ),
++            R.string.error_hint_rate_limited to listOf("http error 429", "too many requests"),
++            R.string.error_hint_storage to listOf("no space left", "errno 28"),
++            R.string.error_hint_permission to listOf("permission denied", "errno 13"),
++            R.string.error_hint_region to
++                listOf("not available in your country", "geo restriction", "geo-restrict"),
++            R.string.error_hint_unavailable to
++                listOf("video unavailable", "has been removed", "http error 404", "no longer available"),
++            R.string.error_hint_unsupported to listOf("unsupported url", "is not a valid url"),
++            R.string.error_hint_network to
++                listOf(
++                    "timed out",
++                    "failed to resolve",
++                    "no address associated",
++                    "network is unreachable",
++                    "connection reset",
++                    "connection refused",
++                    "connection aborted",
++                    "remote end closed",
++                ),
++            R.string.error_hint_outdated to outdatedEngineMarkers,
++        )
++
++    fun mayBeOutdatedEngine(message: String?): Boolean =
++        message != null && outdatedEngineMarkers.any { message.contains(it, ignoreCase = true) }
++
++    /** @return null when the cause is not recognized */
++    @StringRes
++    fun from(message: String?): Int? {
++        if (message.isNullOrBlank()) return null
++        // Warnings are often about something that did not cause the failure.
++        val errors = message.lines().filterNot { it.startsWith("WARNING") }.joinToString("\n")
++        return hints.firstOrNull { (_, markers) -> markers.any { errors.contains(it, true) } }?.first
++    }
++}
+diff --git a/app/src/main/java/com/junkfood/seal/util/DownloadUtil.kt b/app/src/main/java/com/junkfood/seal/util/DownloadUtil.kt
+index 0de24a0..98fd3bb 100644
+--- a/app/src/main/java/com/junkfood/seal/util/DownloadUtil.kt
++++ b/app/src/main/java/com/junkfood/seal/util/DownloadUtil.kt
+@@ -57,10 +57,17 @@ object DownloadUtil {
+         const val PATH = "path"
+     }
+ 
+-    private val jsonFormat = Json { ignoreUnknownKeys = true }
++    private val jsonFormat = Json {
++        ignoreUnknownKeys = true
++        coerceInputValues = true
++    }
+ 
+     private const val TAG = "DownloadUtil"
+ 
++    private const val FETCH_RETRIES = 3
++
++    private const val FETCH_TIMEOUT_SECONDS = 20
++
+     const val BASENAME = "%(title).200B"
+ 
+     const val EXTENSION = ".%(ext)s"
+@@ -88,9 +95,10 @@ object DownloadUtil {
+     @CheckResult
+     fun getPlaylistOrVideoInfo(
+         playlistURL: String,
++        taskKey: String? = null,
+         downloadPreferences: DownloadPreferences = DownloadPreferences.createFromPreferences(),
+     ): Result<YoutubeDLInfo> =
+-        YoutubeDL.runCatching {
++        runCatching {
+             ToastUtil.makeToastSuspend(context.getString(R.string.fetching_playlist_info))
+             val request = YoutubeDLRequest(playlistURL)
+             with(request) {
+@@ -98,8 +106,8 @@ object DownloadUtil {
+                 addOption("--flat-playlist")
+                 addOption("--dump-single-json")
+                 addOption("-o", BASENAME)
+-                addOption("-R", "1")
+-                addOption("--socket-timeout", "5")
++                addOption("-R", FETCH_RETRIES)
++                addOption("--socket-timeout", FETCH_TIMEOUT_SECONDS)
+                 downloadPreferences.run {
+                     if (extractAudio) {
+                         addOption("-x")
+@@ -119,7 +127,7 @@ object DownloadUtil {
+                     }
+                 }
+             }
+-            execute(request, playlistURL).out.run {
++            YtDlpEngine.executeWithRecovery(request, taskKey).out.run {
+                 val playlistInfo = jsonFormat.decodeFromString<PlaylistResult>(this)
+                 if (playlistInfo.type != "playlist") {
+                     jsonFormat.decodeFromString<VideoInfo>(this)
+@@ -134,7 +142,7 @@ object DownloadUtil {
+     ): Result<VideoInfo> =
+         request.runCatching {
+             val response: YoutubeDLResponse =
+-                YoutubeDL.getInstance().execute(request, taskKey, null)
++                YtDlpEngine.executeWithRecovery(request, taskKey)
+             jsonFormat.decodeFromString(response.out)
+         }
+ 
+@@ -180,9 +188,9 @@ object DownloadUtil {
+                     } else {
+                         addOption("--dump-single-json")
+                     }
+-                    addOption("-R", "1")
++                    addOption("-R", FETCH_RETRIES)
+                     addOption("--no-playlist")
+-                    addOption("--socket-timeout", "5")
++                    addOption("--socket-timeout", FETCH_TIMEOUT_SECONDS)
+                 }
+             return getVideoInfo(request, taskKey)
+         }
+@@ -677,13 +685,21 @@ object DownloadUtil {
+                     addOption("--ignore-no-formats-error")
+                     addOption("--write-subs")
+                     addOption("--write-auto-subs")
+-                    addOption("--extractor-args", "youtube:skip=translated_subs")
+-                    addOption("--sub-langs", "all,-live_chat")
++                    // One blocked language must not discard the others.
++                    addOption("--ignore-errors")
++                    if (!autoTranslatedSubtitles) {
++                        addOption("--extractor-args", "youtube:skip=translated_subs")
++                    }
++                    addOption("--sub-langs", subtitleLanguage)
+                     when (convertSubtitle) {
+                         CONVERT_ASS -> addOption("--convert-subs", "ass")
+-                        CONVERT_SRT -> addOption("--convert-subs", "srt")
+                         CONVERT_VTT -> addOption("--convert-subs", "vtt")
+                         CONVERT_LRC -> addOption("--convert-subs", "lrc")
++                        else -> {
++                            // YouTube's own SRT has no repeated lines, unlike its converted VTT.
++                            addOption("--sub-format", "srt/vtt/best")
++                            addOption("--convert-subs", "srt")
++                        }
+                     }
+                     addOption("-P", staging.absolutePath)
+                     addOption("-o", OUTPUT_TEMPLATE_ID)
+@@ -692,9 +708,16 @@ object DownloadUtil {
+                     if (forceIpv4) addOption("-4")
+                     if (restrictFilenames) addOption("--restrict-filenames")
+                 }
+-                YoutubeDL.getInstance().execute(request, taskId, progressCallback)
++                val result = runCatching {
++                    YtDlpEngine.executeWithRecovery(request, taskId, progressCallback)
++                }
++                result.exceptionOrNull()?.let { if (it is YoutubeDL.CanceledException) throw it }
+                 val files = staging.listFiles().orEmpty().filter { it.isFile }
+-                if (files.isEmpty()) error(context.getString(R.string.no_separate_subtitles))
++                if (files.isEmpty()) {
++                    val log = result.getOrThrow().err.trim()
++                    val message = context.getString(R.string.no_separate_subtitles)
++                    throw YoutubeDLException(if (log.isEmpty()) message else "$message\n$log")
++                }
+                 val paths =
+                     if (sdcard) {
+                         moveFilesToSdcard(staging, sdcardUri).getOrThrow().also {
+@@ -745,6 +768,8 @@ object DownloadUtil {
+             request
+                 .apply {
+                     addOption("--no-mtime")
++                    // Keep the video when only its subtitles fail. Other failures still exit with 1.
++                    addOption("--ignore-errors")
+                     //                addOption("-v")
+                     if (cookies) {
+                         enableCookies(userAgentString)
+@@ -862,8 +887,11 @@ object DownloadUtil {
+                     for (s in request.buildCommand()) Log.d(TAG, s)
+                 }
+                 .runCatching {
+-                    YoutubeDL.getInstance()
+-                        .execute(request = this, processId = taskId, callback = progressCallback)
++                    YtDlpEngine.executeWithRecovery(
++                        request = this,
++                        processId = taskId,
++                        callback = progressCallback,
++                    )
+                 }
+                 .onFailure { th ->
+                     return if (
+@@ -973,8 +1001,11 @@ object DownloadUtil {
+             }
+ 
+         return runCatching {
+-            YoutubeDL.getInstance()
+-                .execute(request = request, processId = taskId, callback = progressCallback)
++            YtDlpEngine.execute(
++                request = request,
++                processId = taskId,
++                callback = progressCallback,
++            )
+         }
+     }
+ 
+@@ -1016,7 +1047,7 @@ object DownloadUtil {
+             withContext(Dispatchers.Main) { onTaskStarted(template, url) }
+             runCatching {
+                     val response =
+-                        YoutubeDL.getInstance().execute(request = request, processId = taskId) {
++                        YtDlpEngine.execute(request = request, processId = taskId) {
+                             progress,
+                             _,
+                             text ->
+diff --git a/app/src/main/java/com/junkfood/seal/util/PreferenceUtil.kt b/app/src/main/java/com/junkfood/seal/util/PreferenceUtil.kt
+index 544bd55..1868165 100644
+--- a/app/src/main/java/com/junkfood/seal/util/PreferenceUtil.kt
++++ b/app/src/main/java/com/junkfood/seal/util/PreferenceUtil.kt
+@@ -70,6 +70,7 @@ const val SUBTITLE = "subtitle"
+ const val EMBED_SUBTITLE = "embed_subtitle"
+ const val KEEP_SUBTITLE_FILES = "keep_subtitle"
+ const val SUBTITLE_LANGUAGE = "sub_lang"
++const val SUBTITLE_ONLY_SELECTION = "subtitle_only_selection"
+ const val AUTO_SUBTITLE = "auto_subtitle"
+ const val CONVERT_SUBTITLE = "convert_subtitle"
+ const val AUTO_TRANSLATED_SUBTITLES = "translated_subs"
+@@ -122,7 +123,7 @@ private const val INTERVAL_DAY = 86_400_000L
+ private const val INTERVAL_WEEK = 86_400_000L * 7
+ private const val INTERVAL_MONTH = 86_400_000L * 30
+ 
+-const val DEFAULT_INTERVAL = INTERVAL_WEEK // every week
++const val DEFAULT_INTERVAL = INTERVAL_DAY // sites change often
+ 
+ val UpdateIntervalList =
+     mapOf(
+diff --git a/app/src/main/java/com/junkfood/seal/util/SubtitleSelection.kt b/app/src/main/java/com/junkfood/seal/util/SubtitleSelection.kt
+new file mode 100644
+index 0000000..814e830
+--- /dev/null
++++ b/app/src/main/java/com/junkfood/seal/util/SubtitleSelection.kt
+@@ -0,0 +1,47 @@
++package com.junkfood.seal.util
++
++/** Languages picked for a subtitles-only download. */
++data class SubtitleSelection(
++    val vietnamese: Boolean = true,
++    val english: Boolean = false,
++    val original: Boolean = false,
++    val all: Boolean = false,
++) {
++    val isEmpty: Boolean
++        get() = !(vietnamese || english || original || all)
++
++    /** Value for `--sub-langs`: each item is a regex that has to match the whole language code. */
++    fun toLanguageOption(): String =
++        if (all) {
++            "all,-live_chat"
++        } else {
++            buildList {
++                    // "vi-en" is the Vietnamese translation of subtitles written in English.
++                    if (vietnamese) addAll(listOf("vi", "vi-VN", "vi-orig", "vi-en", "vie.*"))
++                    if (english) addAll(listOf("en", "en-US", "en-GB", "en-orig", "eng.*"))
++                    if (original) add(".*-orig")
++                }
++                .joinToString(",")
++        }
++
++    /** "All" means every subtitle that exists; machine translations would add over 100 files. */
++    val includeTranslations: Boolean
++        get() = !all && (vietnamese || english)
++
++    fun encode(): String =
++        buildList {
++                if (vietnamese) add("vi")
++                if (english) add("en")
++                if (original) add("orig")
++                if (all) add("all")
++            }
++            .joinToString(",")
++
++    companion object {
++        fun decode(value: String): SubtitleSelection {
++            if (value.isBlank()) return SubtitleSelection()
++            val items = value.split(",")
++            return SubtitleSelection("vi" in items, "en" in items, "orig" in items, "all" in items)
++        }
++    }
++}
+diff --git a/app/src/main/java/com/junkfood/seal/util/UpdateUtil.kt b/app/src/main/java/com/junkfood/seal/util/UpdateUtil.kt
+index c08e8a4..1fbe470 100644
+--- a/app/src/main/java/com/junkfood/seal/util/UpdateUtil.kt
++++ b/app/src/main/java/com/junkfood/seal/util/UpdateUtil.kt
+@@ -11,9 +11,9 @@ import com.junkfood.seal.App.Companion.context
+ import com.junkfood.seal.R
+ import com.junkfood.seal.util.FileUtil.getFileProvider
+ import com.junkfood.seal.util.PreferenceUtil.getInt
+-import com.junkfood.seal.util.PreferenceUtil.updateLong
+ import com.yausername.youtubedl_android.YoutubeDL
+ import java.io.File
++import java.io.IOException
+ import java.util.regex.Pattern
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.flow.Flow
+@@ -48,30 +48,15 @@ object UpdateUtil {
+     private val requestForReleases =
+         Request.Builder().url("https://api.github.com/repos/${OWNER}/${REPO}/releases").build()
+ 
+-    private const val ytdlpNightlyBuildRelease =
+-        "https://api.github.com/repos/yt-dlp/yt-dlp-nightly-builds/releases/latest"
+-
+     private val jsonFormat = Json { ignoreUnknownKeys = true }
+ 
+-    suspend fun updateYtDlp(): YoutubeDL.UpdateStatus? =
+-        withContext(Dispatchers.IO) {
+-            val channel =
+-                when (YT_DLP_UPDATE_CHANNEL.getInt()) {
+-                    YT_DLP_NIGHTLY -> YoutubeDL.UpdateChannel.NIGHTLY
+-                    else -> YoutubeDL.UpdateChannel.STABLE
+-                }
++    suspend fun updateYtDlp(): YoutubeDL.UpdateStatus =
++        withContext(Dispatchers.IO) { YtDlpEngine.update() }
+ 
+-            YoutubeDL.getInstance()
+-                .updateYoutubeDL(appContext = context, updateChannel = channel)
+-                .also {
+-                    if (it == YoutubeDL.UpdateStatus.DONE) {
+-                        YoutubeDL.getInstance().version(context)?.let {
+-                            PreferenceUtil.encodeString(YT_DLP_VERSION, it)
+-                        }
+-                    }
+-                    val now = System.currentTimeMillis()
+-                    YT_DLP_UPDATE_TIME.updateLong(now)
+-                }
++    internal fun fetchRelease(client: OkHttpClient, url: String): Release =
++        client.newCall(Request.Builder().url(url).build()).execute().use {
++            if (!it.isSuccessful) throw IOException("HTTP ${it.code}")
++            jsonFormat.decodeFromString<Release>(it.body.string())
+         }
+ 
+     private fun getLatestRelease(): Release =
+diff --git a/app/src/main/java/com/junkfood/seal/util/VideoInfo.kt b/app/src/main/java/com/junkfood/seal/util/VideoInfo.kt
+index 1b6857d..01bbbba 100644
+--- a/app/src/main/java/com/junkfood/seal/util/VideoInfo.kt
++++ b/app/src/main/java/com/junkfood/seal/util/VideoInfo.kt
+@@ -195,8 +195,9 @@ data class PlaylistEntry(
+ 
+ @Serializable
+ data class SubtitleFormat(
+-    val ext: String,
+-    val url: String,
++    val ext: String = "",
++    // Absent when the site provides the subtitle text inline.
++    val url: String = "",
+     val name: String? = null,
+     val protocol: String? = null,
+ )
+diff --git a/app/src/main/java/com/junkfood/seal/util/YtDlpEngine.kt b/app/src/main/java/com/junkfood/seal/util/YtDlpEngine.kt
+new file mode 100644
+index 0000000..2b3df5c
+--- /dev/null
++++ b/app/src/main/java/com/junkfood/seal/util/YtDlpEngine.kt
+@@ -0,0 +1,180 @@
++package com.junkfood.seal.util
++
++import android.content.Context
++import android.util.Log
++import com.junkfood.seal.App
++import com.junkfood.seal.util.PreferenceUtil.getInt
++import com.junkfood.seal.util.PreferenceUtil.updateLong
++import com.yausername.aria2c.Aria2c
++import com.yausername.ffmpeg.FFmpeg
++import com.yausername.youtubedl_android.YoutubeDL
++import com.yausername.youtubedl_android.YoutubeDLException
++import com.yausername.youtubedl_android.YoutubeDLRequest
++import com.yausername.youtubedl_android.YoutubeDLResponse
++import java.io.File
++import java.io.IOException
++import java.util.concurrent.TimeUnit
++import java.util.concurrent.locks.ReentrantReadWriteLock
++import kotlin.concurrent.read
++import okhttp3.OkHttpClient
++import okhttp3.Request
++
++/**
++ * Single entry point for running yt-dlp. Every caller waits for the native packages to be unpacked,
++ * and the yt-dlp file is never swapped while a process is still reading from it.
++ */
++object YtDlpEngine {
++    private const val TAG = "YtDlpEngine"
++
++    /** Older releases reject the `--js-runtimes` option that the bundled library always passes. */
++    private const val MIN_VERSION = "2025.11.12"
++
++    private const val LIBRARY_PREFS = "youtubedl-android"
++    private const val KEY_VERSION = "dlpVersion"
++    private const val KEY_VERSION_NAME = "dlpVersionName"
++    private const val KEY_MIGRATED = "taiVideoLocalMinVersion"
++    private const val BINARY_NAME = "yt-dlp"
++
++    private const val RECOVERY_INTERVAL = 6 * 60 * 60 * 1000L
++    private const val SWAP_TIMEOUT_SECONDS = 10L
++
++    private val context: Context
++        get() = App.context
++
++    private val lock = ReentrantReadWriteLock()
++    private val updateMutex = Any()
++    private val client = OkHttpClient()
++
++    @Volatile private var ready = false
++    @Volatile private var lastRecoveryTime = 0L
++
++    private val libraryPrefs
++        get() = context.getSharedPreferences(LIBRARY_PREFS, Context.MODE_PRIVATE)
++
++    private val binaryDir
++        get() = File(context.noBackupFilesDir, "${YoutubeDL.baseName}/${YoutubeDL.ytdlpDirName}")
++
++    /** Blocks until the engine can be used. Unpacking takes a few seconds after an install. */
++    @Synchronized
++    fun ensureReady() {
++        if (ready) return
++        discardIncompatibleBinary()
++        YoutubeDL.init(context)
++        FFmpeg.init(context)
++        Aria2c.init(context)
++        ready = true
++    }
++
++    /** yt-dlp survives app updates, so a copy that is too old has to be replaced explicitly. */
++    private fun discardIncompatibleBinary() {
++        val prefs = libraryPrefs
++        if (prefs.getString(KEY_MIGRATED, null) == MIN_VERSION) return
++        if (isOlderThan(prefs.getString(KEY_VERSION, null), MIN_VERSION)) {
++            binaryDir.deleteRecursively()
++            prefs.edit().remove(KEY_VERSION).remove(KEY_VERSION_NAME).apply()
++            YT_DLP_UPDATE_TIME.updateLong(0L)
++        }
++        prefs.edit().putString(KEY_MIGRATED, MIN_VERSION).apply()
++    }
++
++    /** Versions are zero-padded dates, so they sort as text. An unknown version counts as old. */
++    internal fun isOlderThan(version: String?, minimum: String): Boolean =
++        version.isNullOrEmpty() || version < minimum
++
++    fun execute(
++        request: YoutubeDLRequest,
++        processId: String? = null,
++        callback: ((Float, Long, String) -> Unit)? = null,
++    ): YoutubeDLResponse {
++        ensureReady()
++        return lock.read { YoutubeDL.execute(request, processId, callback) }
++    }
++
++    /**
++     * Same as [execute], but when the failure looks like a site change that an outdated yt-dlp can't
++     * handle, updates yt-dlp and tries once more.
++     */
++    fun executeWithRecovery(
++        request: YoutubeDLRequest,
++        processId: String? = null,
++        callback: ((Float, Long, String) -> Unit)? = null,
++    ): YoutubeDLResponse =
++        try {
++            execute(request, processId, callback)
++        } catch (e: YoutubeDLException) {
++            if (!DownloadErrorHint.mayBeOutdatedEngine(e.message) || !updateForRecovery()) throw e
++            Log.i(TAG, "yt-dlp was updated, retrying")
++            execute(request, processId, callback)
++        }
++
++    /** @return true if a different version was installed */
++    private fun updateForRecovery(): Boolean =
++        synchronized(updateMutex) {
++            val now = System.currentTimeMillis()
++            if (now - lastRecoveryTime < RECOVERY_INTERVAL) return false
++            lastRecoveryTime = now
++            runCatching { update() == YoutubeDL.UpdateStatus.DONE }
++                .onFailure { Log.w(TAG, "update failed", it) }
++                .getOrDefault(false)
++        }
++
++    /** Installs the newest yt-dlp of the selected channel. */
++    fun update(): YoutubeDL.UpdateStatus =
++        synchronized(updateMutex) {
++            ensureReady()
++            val channel =
++                when (YT_DLP_UPDATE_CHANNEL.getInt()) {
++                    YT_DLP_NIGHTLY -> YoutubeDL.UpdateChannel.NIGHTLY
++                    else -> YoutubeDL.UpdateChannel.STABLE
++                }
++            val release = UpdateUtil.fetchRelease(client, channel.apiUrl)
++            val tag = release.tagName ?: throw IOException("yt-dlp release has no tag")
++            val status =
++                if (tag == libraryPrefs.getString(KEY_VERSION, null)) {
++                    YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE
++                } else {
++                    val asset =
++                        release.assets?.find { it.name == BINARY_NAME }
++                            ?: throw IOException("yt-dlp release has no binary")
++                    install(asset)
++                    libraryPrefs
++                        .edit()
++                        .putString(KEY_VERSION, tag)
++                        .putString(KEY_VERSION_NAME, release.name)
++                        .apply()
++                    PreferenceUtil.encodeString(YT_DLP_VERSION, tag)
++                    YoutubeDL.UpdateStatus.DONE
++                }
++            YT_DLP_UPDATE_TIME.updateLong(System.currentTimeMillis())
++            status
++        }
++
++    private fun install(asset: UpdateUtil.AssetsItem) {
++        val url = asset.browserDownloadUrl ?: throw IOException("yt-dlp release has no URL")
++        // Same file system as the target, so that the rename below is atomic.
++        val staged = File(binaryDir, "$BINARY_NAME.new")
++        try {
++            client.newCall(Request.Builder().url(url).build()).execute().use { response ->
++                if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
++                staged.parentFile?.mkdirs()
++                response.body.byteStream().use { input ->
++                    staged.outputStream().use { input.copyTo(it) }
++                }
++            }
++            if (asset.size != null && staged.length() != asset.size.toLong())
++                throw IOException("incomplete yt-dlp download")
++
++            val writeLock = lock.writeLock()
++            if (!writeLock.tryLock(SWAP_TIMEOUT_SECONDS, TimeUnit.SECONDS))
++                throw IOException("yt-dlp is in use")
++            try {
++                if (!staged.renameTo(File(binaryDir, BINARY_NAME)))
++                    throw IOException("could not replace yt-dlp")
++            } finally {
++                writeLock.unlock()
++            }
++        } finally {
++            staged.delete()
++        }
++    }
++}
+diff --git a/app/src/main/res/values-vi/strings.xml b/app/src/main/res/values-vi/strings.xml
+index 28e99bf..874cd0e 100644
+--- a/app/src/main/res/values-vi/strings.xml
++++ b/app/src/main/res/values-vi/strings.xml
+@@ -1,7 +1,22 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+     <string name="download_subtitles_only">Chỉ tải phụ đề</string>
+-    <string name="no_separate_subtitles">Không tải được phụ đề rời từ liên kết này.</string>
++    <string name="subtitle_only_desc">Chọn ngôn ngữ cần tải. Phụ đề được lưu dạng SRT, trừ khi bạn chọn định dạng khác trong cài đặt.</string>
++    <string name="subtitle_vietnamese">Tiếng Việt (kể cả bản dịch tự động)</string>
++    <string name="subtitle_english">Tiếng Anh (kể cả bản dịch tự động)</string>
++    <string name="subtitle_original">Phụ đề tự động theo ngôn ngữ gốc</string>
++    <string name="subtitle_all">Tất cả phụ đề có sẵn</string>
++    <string name="retry_download">Thử lại</string>
++    <string name="error_hint_login">Trang web yêu cầu đăng nhập. Hãy vào Cài đặt → Mạng → Cookies để đăng nhập rồi thử lại.</string>
++    <string name="error_hint_rate_limited">Trang web đang chặn tạm thời vì có quá nhiều yêu cầu. Hãy đợi một lúc hoặc đổi mạng rồi thử lại.</string>
++    <string name="error_hint_storage">Bộ nhớ đã đầy. Hãy xóa bớt tệp rồi thử lại.</string>
++    <string name="error_hint_permission">Không ghi được vào thư mục lưu. Hãy chọn thư mục khác trong Cài đặt.</string>
++    <string name="error_hint_region">Video bị chặn ở khu vực của bạn.</string>
++    <string name="error_hint_unavailable">Video đã bị xóa hoặc không còn xem được.</string>
++    <string name="error_hint_unsupported">Liên kết này không được hỗ trợ. Hãy kiểm tra lại liên kết.</string>
++    <string name="error_hint_network">Kết nối mạng không ổn định. Hãy kiểm tra mạng rồi thử lại.</string>
++    <string name="error_hint_outdated">Trang web có thể vừa thay đổi. Hãy cập nhật yt-dlp trong Cài đặt → Tổng quan rồi thử lại.</string>
++    <string name="no_separate_subtitles">Không tìm thấy phụ đề ở ngôn ngữ đã chọn. Hãy thử “Tất cả phụ đề có sẵn”.</string>
+     <string name="video_directory">Thư mục video</string>
+     <string name="thumbnail_directory">Thư mục ảnh thumbnail (JPG/PNG)</string>
+     <string name="subtitle_directory">Thư mục phụ đề (SRT/VTT/ASS)</string>
+@@ -167,7 +182,7 @@
+     <string name="status_downloading">Đang tải</string>
+     <string name="status_canceled">Đã hủy</string>
+     <string name="status_fetching_video_info">Đang nạp thông tin</string>
+-    <string name="status_error">Lỗ</string>
++    <string name="status_error">Lỗi</string>
+     <string name="copy_link">Sao chép link</string>
+     <string name="copy_error_report">Sao chép báo cáo</string>
+     <string name="video_resolution">Độ phân giải video</string>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index f494c07..507898a 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -1,6 +1,21 @@
+ <resources>
+     <string name="download_subtitles_only">Download subtitles only</string>
+-    <string name="no_separate_subtitles">No separate subtitles were downloaded for this link.</string>
++    <string name="subtitle_only_desc">Choose the languages to download. Subtitles are saved as SRT unless another format is set in settings.</string>
++    <string name="subtitle_vietnamese">Vietnamese (including auto-translated)</string>
++    <string name="subtitle_english">English (including auto-translated)</string>
++    <string name="subtitle_original">Auto-generated in the original language</string>
++    <string name="subtitle_all">All available subtitles</string>
++    <string name="retry_download">Retry</string>
++    <string name="error_hint_login">The site requires signing in. Sign in under Settings → Network → Cookies, then try again.</string>
++    <string name="error_hint_rate_limited">The site is temporarily blocking requests. Wait a while or switch networks, then try again.</string>
++    <string name="error_hint_storage">Storage is full. Free up some space, then try again.</string>
++    <string name="error_hint_permission">Could not write to the download folder. Choose another folder in Settings.</string>
++    <string name="error_hint_region">This video is blocked in your region.</string>
++    <string name="error_hint_unavailable">This video was removed or is no longer available.</string>
++    <string name="error_hint_unsupported">This link is not supported. Check the link.</string>
++    <string name="error_hint_network">The network connection is unstable. Check it, then try again.</string>
++    <string name="error_hint_outdated">The site may have changed. Update yt-dlp under Settings → General, then try again.</string>
++    <string name="no_separate_subtitles">No subtitles found in the chosen languages. Try “All available subtitles”.</string>
+     <string name="app_name" translatable="false">Tải Video Local</string>
+     <string name="video_directory">Video folder</string>
+     <string name="thumbnail_directory">Thumbnail folder (JPG/PNG)</string>
+diff --git a/app/src/test/java/com/junkfood/seal/DownloadReliabilityTest.kt b/app/src/test/java/com/junkfood/seal/DownloadReliabilityTest.kt
+new file mode 100644
+index 0000000..100ecba
+--- /dev/null
++++ b/app/src/test/java/com/junkfood/seal/DownloadReliabilityTest.kt
+@@ -0,0 +1,48 @@
++package com.junkfood.seal
++
++import com.junkfood.seal.util.DownloadErrorHint
++import com.junkfood.seal.util.SubtitleSelection
++import com.junkfood.seal.util.YtDlpEngine
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class DownloadReliabilityTest {
++    @Test
++    fun engineVersionComparison() {
++        val minimum = "2025.11.12"
++        assertTrue(YtDlpEngine.isOlderThan(null, minimum))
++        assertTrue(YtDlpEngine.isOlderThan("2025.09.26", minimum))
++        assertFalse(YtDlpEngine.isOlderThan("2025.11.12", minimum))
++        assertFalse(YtDlpEngine.isOlderThan("2026.12.12.233012", minimum))
++    }
++
++    @Test
++    fun errorHints() {
++        val bot = "ERROR: [youtube] x: Sign in to confirm you’re not a bot. Use --cookies"
++        assertEquals(R.string.error_hint_login, DownloadErrorHint.from(bot))
++        assertFalse(DownloadErrorHint.mayBeOutdatedEngine(bot))
++
++        val forbidden = "ERROR: unable to download video data: HTTP Error 403: Forbidden"
++        assertEquals(R.string.error_hint_outdated, DownloadErrorHint.from(forbidden))
++        assertTrue(DownloadErrorHint.mayBeOutdatedEngine(forbidden))
++
++        val timeout = "WARNING: HTTP Error 429\nERROR: [generic] The read operation timed out"
++        assertEquals(R.string.error_hint_network, DownloadErrorHint.from(timeout))
++
++        assertNull(DownloadErrorHint.from(null))
++        assertNull(DownloadErrorHint.from("something else"))
++    }
++
++    @Test
++    fun subtitleSelection() {
++        val selection = SubtitleSelection(vietnamese = true, english = true)
++        assertEquals(selection, SubtitleSelection.decode(selection.encode()))
++        assertEquals(SubtitleSelection(), SubtitleSelection.decode(""))
++        assertTrue("vi" in selection.toLanguageOption().split(","))
++        assertEquals("all,-live_chat", SubtitleSelection(all = true).toLanguageOption())
++        assertFalse(SubtitleSelection(all = true).includeTranslations)
++    }
++}
+diff --git a/buildSrc/src/main/kotlin/Version.kt b/buildSrc/src/main/kotlin/Version.kt
+index e603d59..4936cb9 100644
+--- a/buildSrc/src/main/kotlin/Version.kt
++++ b/buildSrc/src/main/kotlin/Version.kt
+@@ -57,4 +57,4 @@ private const val BETA = VARIANT * 2
+ private const val RELEASE_CANDIDATE = VARIANT * 3
+ 
+ val currentVersion: Version =
+-    Version.Alpha(versionMajor = 2, versionMinor = 0, versionPatch = 0, versionBuild = 7)
++    Version.Alpha(versionMajor = 2, versionMinor = 0, versionPatch = 0, versionBuild = 8)
+diff --git a/gradle/libs.versions.toml b/gradle/libs.versions.toml
+index d70e759..30d2ebc 100644
+--- a/gradle/libs.versions.toml
++++ b/gradle/libs.versions.toml
+@@ -30,7 +30,9 @@ okhttp = "5.0.0-alpha.10"
+ room = "2.6.1"
+ ksp = "2.0.20-1.0.25"
+ 
+-youtubedlAndroid = "0.17.3"
++youtubedlAndroid = "0.18.1"
++# ffmpeg was not published for 0.18.1
++youtubedlAndroidFfmpeg = "0.18.0"
+ 
+ mmkv = "1.3.12"
+ # pin to v1.3.x for 32-bit support
+@@ -105,7 +107,7 @@ room-compiler = { group = "androidx.room", name = "room-compiler", version.ref =
+ #youtubedl-android-aria2c = { group = "com.github.yausername.youtubedl_android", name = "aria2c", version.ref = "youtubedlAndroid" }
+ 
+ youtubedl-android-library = { group = "io.github.junkfood02.youtubedl-android", name = "library", version.ref = "youtubedlAndroid" }
+-youtubedl-android-ffmpeg = { group = "io.github.junkfood02.youtubedl-android", name = "ffmpeg", version.ref = "youtubedlAndroid" }
++youtubedl-android-ffmpeg = { group = "io.github.junkfood02.youtubedl-android", name = "ffmpeg", version.ref = "youtubedlAndroidFfmpeg" }
+ youtubedl-android-aria2c = { group = "io.github.junkfood02.youtubedl-android", name = "aria2c", version.ref = "youtubedlAndroid" }
+ 
+ mmkv = { group = "com.tencent", name = "mmkv", version.ref = "mmkv" }
