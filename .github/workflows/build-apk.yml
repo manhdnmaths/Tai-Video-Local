@@ -14,8 +14,12 @@ jobs:
       - name: Extract source
         run: unzip -q Tai-Video-Local-Source-v2.0.0-alpha.6.zip -d source
       - name: Apply patches
-        working-directory: source/Tai-Video-Local-2.0.0-alpha.6
-        run: git apply --verbose "$GITHUB_WORKSPACE"/patches/*.patch
+        # Run from the repository root: in a subdirectory, git apply skips every file and still succeeds.
+        run: |
+          for patch in patches/*.patch; do
+            git apply --verbose --directory=source/Tai-Video-Local-2.0.0-alpha.6 "$patch"
+          done
+          grep -q 'versionBuild = 8)' source/Tai-Video-Local-2.0.0-alpha.6/buildSrc/src/main/kotlin/Version.kt
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
