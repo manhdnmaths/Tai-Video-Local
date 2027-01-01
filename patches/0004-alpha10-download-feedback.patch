@@ -1,0 +1,327 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 4ce47ae..05ca7df 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -47,7 +47,7 @@ android {
+         applicationId = "vn.thanglong.taiyoutubelocal"
+         minSdk = 24
+         targetSdk = 35
+-        versionCode = 200_000_190
++        versionCode = 200_000_200
+         check(versionCode == currentVersionCode)
+ 
+         versionName = baseVersionName
+diff --git a/app/src/main/java/com/junkfood/seal/download/DownloaderV2.kt b/app/src/main/java/com/junkfood/seal/download/DownloaderV2.kt
+index 5394dc4..8aac861 100644
+--- a/app/src/main/java/com/junkfood/seal/download/DownloaderV2.kt
++++ b/app/src/main/java/com/junkfood/seal/download/DownloaderV2.kt
+@@ -3,6 +3,7 @@ package com.junkfood.seal.download
+ import android.app.PendingIntent
+ import android.content.Context
+ import android.util.Log
++import android.widget.Toast
+ import androidx.compose.runtime.mutableStateMapOf
+ import androidx.compose.runtime.snapshotFlow
+ import androidx.compose.runtime.snapshots.SnapshotStateMap
+@@ -148,7 +149,7 @@ class DownloaderV2Impl(private val appContext: Context) : DownloaderV2, KoinComp
+                         }
+                     state.copy(downloadState = downloadState)
+                 }
+-        taskList.forEach(::enqueue)
++        taskStateMap += taskList
+     }
+ 
+     private fun Map<Task, Task.State>.countRunning(): Int = count { (_, state) ->
+@@ -170,11 +171,41 @@ class DownloaderV2Impl(private val appContext: Context) : DownloaderV2, KoinComp
+             is FetchingInfo,
+             is Running,
+             Idle,
+-            ReadyWithInfo -> return
+-            else -> taskStateMap += task to state
++            ReadyWithInfo -> {
++                acknowledge(R.string.task_already_active)
++                return
++            }
++            else -> {
++                taskStateMap += task to state
++                acknowledge(R.string.task_accepted)
++            }
+         }
+     }
+ 
++    private var acknowledgement: Toast? = null
++
++    /** The dialog closes at once, often over another app, so confirm that the tap was received. */
++    private fun acknowledge(textId: Int) {
++        scope.launch(Dispatchers.Main) {
++            // Replace the previous one, or a playlist would queue a toast per video.
++            acknowledgement?.cancel()
++            acknowledgement =
++                Toast.makeText(appContext, appContext.getString(textId), Toast.LENGTH_LONG).also {
++                    it.show()
++                }
++        }
++    }
++
++    /** yt-dlp reports nothing until the transfer starts, which can take a while. */
++    private fun Task.notifyStarted(textId: Int) {
++        NotificationUtil.notifyProgress(
++            title = viewState.title,
++            notificationId = notificationId,
++            taskId = id,
++            text = appContext.getString(textId),
++        )
++    }
++
+     /**
+      * Noted the caller is responsible for stopping the [task] before removing it
+      *
+@@ -259,6 +290,7 @@ class DownloaderV2Impl(private val appContext: Context) : DownloaderV2, KoinComp
+         check(downloadState == Idle)
+         val task = this
+         val taskInfo = task.type
++        notifyStarted(R.string.status_fetching_video_info)
+         val playlistIndex = if (taskInfo is TypeInfo.Playlist) taskInfo.index else null
+         scope
+             .launch(Dispatchers.Default) {
+@@ -295,6 +327,7 @@ class DownloaderV2Impl(private val appContext: Context) : DownloaderV2, KoinComp
+             execute()
+             return
+         }
++        notifyStarted(R.string.status_downloading)
+         scope
+             .launch(Dispatchers.Default) {
+                 val progressCallback: (Float, Long, String) -> Unit = { progressPercentage, _, text ->
+@@ -389,6 +422,7 @@ class DownloaderV2Impl(private val appContext: Context) : DownloaderV2, KoinComp
+                 downloadState = DownloadState.Canceled(action = FetchInfo)
+             }
+             ReadyWithInfo -> {
++                NotificationUtil.cancelNotification(notificationId)
+                 downloadState = DownloadState.Canceled(action = Download)
+             }
+ 
+diff --git a/app/src/main/java/com/junkfood/seal/ui/page/downloadv2/ActiveDownloads.kt b/app/src/main/java/com/junkfood/seal/ui/page/downloadv2/ActiveDownloads.kt
+new file mode 100644
+index 0000000..72d3496
+--- /dev/null
++++ b/app/src/main/java/com/junkfood/seal/ui/page/downloadv2/ActiveDownloads.kt
+@@ -0,0 +1,123 @@
++package com.junkfood.seal.ui.page.downloadv2
++
++import android.Manifest
++import android.content.pm.PackageManager
++import android.os.Build
++import androidx.activity.compose.rememberLauncherForActivityResult
++import androidx.activity.result.contract.ActivityResultContracts
++import androidx.compose.animation.AnimatedVisibility
++import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.layout.Row
++import androidx.compose.foundation.layout.Spacer
++import androidx.compose.foundation.layout.fillMaxWidth
++import androidx.compose.foundation.layout.padding
++import androidx.compose.foundation.layout.size
++import androidx.compose.foundation.layout.width
++import androidx.compose.material3.CircularProgressIndicator
++import androidx.compose.material3.LinearProgressIndicator
++import androidx.compose.material3.MaterialTheme
++import androidx.compose.material3.Surface
++import androidx.compose.material3.Text
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.LaunchedEffect
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.platform.LocalContext
++import androidx.compose.ui.res.stringResource
++import androidx.compose.ui.text.style.TextOverflow
++import androidx.compose.ui.unit.dp
++import androidx.core.content.ContextCompat
++import com.junkfood.seal.R
++import com.junkfood.seal.download.Task
++import com.junkfood.seal.download.Task.DownloadState.FetchingInfo
++import com.junkfood.seal.download.Task.DownloadState.Idle
++import com.junkfood.seal.download.Task.DownloadState.ReadyWithInfo
++import com.junkfood.seal.download.Task.DownloadState.Running
++import com.junkfood.seal.util.NOTIFICATION_PERMISSION_ASKED
++import com.junkfood.seal.util.PreferenceUtil.getBoolean
++import com.junkfood.seal.util.PreferenceUtil.updateBoolean
++
++internal val Task.DownloadState.isActive: Boolean
++    get() =
++        when (this) {
++            is FetchingInfo,
++            is Running,
++            Idle,
++            ReadyWithInfo -> true
++            else -> false
++        }
++
++/** Shows that work is going on, whatever part of the list is on screen. */
++@Composable
++internal fun ActiveDownloadsBanner(modifier: Modifier = Modifier, activeTasks: List<Task.State>) {
++    AnimatedVisibility(visible = activeTasks.isNotEmpty(), modifier = modifier) {
++        // Running tasks sort first. The list is empty while the banner animates out.
++        val current = activeTasks.minByOrNull { it.downloadState }
++        val state = current?.downloadState
++        val progress = (state as? Running)?.progress ?: -1f
++
++        Surface(
++            color = MaterialTheme.colorScheme.primaryContainer,
++            shape = MaterialTheme.shapes.medium,
++            modifier = Modifier.fillMaxWidth(),
++        ) {
++            Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
++                Row(verticalAlignment = Alignment.CenterVertically) {
++                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.5.dp)
++                    Spacer(Modifier.width(12.dp))
++                    Column {
++                        val status =
++                            when (state) {
++                                is FetchingInfo ->
++                                    stringResource(R.string.status_fetching_video_info)
++                                is Running ->
++                                    stringResource(R.string.status_downloading) +
++                                        if (progress > 0f) " %.0f%%".format(progress * 100) else "…"
++                                else -> stringResource(R.string.status_enqueued)
++                            }
++                        Text(
++                            text =
++                                if (activeTasks.size > 1)
++                                    stringResource(R.string.active_downloads, activeTasks.size) +
++                                        " · " +
++                                        status
++                                else status,
++                            style = MaterialTheme.typography.titleSmall,
++                        )
++                        Text(
++                            text = current?.viewState?.title.orEmpty(),
++                            style = MaterialTheme.typography.bodySmall,
++                            maxLines = 1,
++                            overflow = TextOverflow.Ellipsis,
++                        )
++                    }
++                }
++                val barModifier = Modifier.fillMaxWidth().padding(top = 10.dp)
++                if (progress > 0f) {
++                    LinearProgressIndicator(progress = { progress }, modifier = barModifier)
++                } else {
++                    LinearProgressIndicator(modifier = barModifier)
++                }
++            }
++        }
++    }
++}
++
++/** Without this permission, Android 13 and later silently drop the progress notifications. */
++@Composable
++internal fun RequestNotificationPermissionOnce() {
++    if (Build.VERSION.SDK_INT < 33) return
++    val context = LocalContext.current
++    val launcher =
++        rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
++    LaunchedEffect(Unit) {
++        val permission = Manifest.permission.POST_NOTIFICATIONS
++        val granted =
++            ContextCompat.checkSelfPermission(context, permission) ==
++                PackageManager.PERMISSION_GRANTED
++        if (!granted && !NOTIFICATION_PERMISSION_ASKED.getBoolean()) {
++            NOTIFICATION_PERMISSION_ASKED.updateBoolean(true)
++            launcher.launch(permission)
++        }
++    }
++}
+diff --git a/app/src/main/java/com/junkfood/seal/ui/page/downloadv2/DownloadPageV2.kt b/app/src/main/java/com/junkfood/seal/ui/page/downloadv2/DownloadPageV2.kt
+index ec30c5b..1062668 100644
+--- a/app/src/main/java/com/junkfood/seal/ui/page/downloadv2/DownloadPageV2.kt
++++ b/app/src/main/java/com/junkfood/seal/ui/page/downloadv2/DownloadPageV2.kt
+@@ -206,6 +206,8 @@ fun DownloadPageV2(
+     val clipboardManager = LocalClipboardManager.current
+     val uriHandler = LocalUriHandler.current
+ 
++    RequestNotificationPermissionOnce()
++
+     DownloadPageImplV2(
+         modifier = modifier,
+         taskDownloadStateMap = downloader.getTaskStateMap(),
+@@ -361,6 +363,21 @@ fun DownloadPageImplV2(
+                 else HeaderSpacingDp.dp.toPx()
+             }
+         var headerOffset by remember { mutableFloatStateOf(spacerHeight) }
++        // A new task must be visible right away, whatever the filter or scroll position.
++        var knownTasks by remember { mutableStateOf(taskDownloadStateMap.keys.toSet()) }
++        LaunchedEffect(taskDownloadStateMap.size) {
++            val tasks = taskDownloadStateMap.keys.toSet()
++            val hasNewTask = (tasks - knownTasks).isNotEmpty()
++            knownTasks = tasks
++            if (hasNewTask) {
++                activeFilter = Filter.All
++                lazyListState.animateScrollToItem(0)
++            }
++        }
++        val activeTasks by remember {
++            derivedStateOf { taskDownloadStateMap.values.filter { it.downloadState.isActive } }
++        }
++
+         var isGridView by rememberSaveable { mutableStateOf(true) }
+ 
+         Column(
+@@ -419,6 +436,10 @@ fun DownloadPageImplV2(
+                             }
+                         }
+                     }
++                    ActiveDownloadsBanner(
++                        modifier = Modifier.padding(horizontal = 20.dp).padding(top = 8.dp),
++                        activeTasks = activeTasks,
++                    )
+                     Spacer(Modifier.height(8.dp))
+                     if (headerOffset <= 0.1f && spacerHeight > 0f) {
+                         HorizontalDivider(thickness = Dp.Hairline)
+diff --git a/app/src/main/java/com/junkfood/seal/util/PreferenceUtil.kt b/app/src/main/java/com/junkfood/seal/util/PreferenceUtil.kt
+index 1868165..c17c37b 100644
+--- a/app/src/main/java/com/junkfood/seal/util/PreferenceUtil.kt
++++ b/app/src/main/java/com/junkfood/seal/util/PreferenceUtil.kt
+@@ -64,6 +64,7 @@ const val SUBDIRECTORY_PLAYLIST_TITLE = "subdirectory_playlist_title"
+ const val PLAYLIST = "playlist"
+ private const val LANGUAGE = "language"
+ const val NOTIFICATION = "notification"
++const val NOTIFICATION_PERMISSION_ASKED = "notification_permission_asked"
+ private const val THEME_COLOR = "theme_color"
+ const val PALETTE_STYLE = "palette_style"
+ const val SUBTITLE = "subtitle"
+diff --git a/app/src/main/res/values-vi/strings.xml b/app/src/main/res/values-vi/strings.xml
+index 874cd0e..bbed182 100644
+--- a/app/src/main/res/values-vi/strings.xml
++++ b/app/src/main/res/values-vi/strings.xml
+@@ -16,6 +16,9 @@
+     <string name="error_hint_unsupported">Liên kết này không được hỗ trợ. Hãy kiểm tra lại liên kết.</string>
+     <string name="error_hint_network">Kết nối mạng không ổn định. Hãy kiểm tra mạng rồi thử lại.</string>
+     <string name="error_hint_outdated">Trang web có thể vừa thay đổi. Hãy cập nhật yt-dlp trong Cài đặt → Tổng quan rồi thử lại.</string>
++    <string name="active_downloads">Đang xử lý %d mục</string>
++    <string name="task_accepted">Đã nhận lệnh, đang xử lý…</string>
++    <string name="task_already_active">Mục này đang được tải rồi</string>
+     <string name="no_separate_subtitles">Không tìm thấy phụ đề ở ngôn ngữ đã chọn. Hãy thử “Tất cả phụ đề có sẵn”.</string>
+     <string name="video_directory">Thư mục video</string>
+     <string name="thumbnail_directory">Thư mục ảnh thumbnail (JPG/PNG)</string>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 507898a..356a6f4 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -15,6 +15,9 @@
+     <string name="error_hint_unsupported">This link is not supported. Check the link.</string>
+     <string name="error_hint_network">The network connection is unstable. Check it, then try again.</string>
+     <string name="error_hint_outdated">The site may have changed. Update yt-dlp under Settings → General, then try again.</string>
++    <string name="active_downloads">Processing %d items</string>
++    <string name="task_accepted">Request received, processing…</string>
++    <string name="task_already_active">This item is already downloading</string>
+     <string name="no_separate_subtitles">No subtitles found in the chosen languages. Try “All available subtitles”.</string>
+     <string name="app_name" translatable="false">Tải Video Local</string>
+     <string name="video_directory">Video folder</string>
+diff --git a/buildSrc/src/main/kotlin/Version.kt b/buildSrc/src/main/kotlin/Version.kt
+index ca90b1e..5cfba25 100644
+--- a/buildSrc/src/main/kotlin/Version.kt
++++ b/buildSrc/src/main/kotlin/Version.kt
+@@ -57,4 +57,4 @@ private const val BETA = VARIANT * 2
+ private const val RELEASE_CANDIDATE = VARIANT * 3
+ 
+ val currentVersion: Version =
+-    Version.Alpha(versionMajor = 2, versionMinor = 0, versionPatch = 0, versionBuild = 9)
++    Version.Alpha(versionMajor = 2, versionMinor = 0, versionPatch = 0, versionBuild = 10)
